@@ -35,6 +35,7 @@ class AppThemeManager(
     private var isSensorRegistered = false
     private var isObserverRegistered = false
     private var isCarSignalObserverRegistered = false
+    private var isThemeSignalObserverRegistered = false
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -57,6 +58,13 @@ class AppThemeManager(
     // Car ILL+ is a binary signal already debounced by the car hardware, so emit
     // immediately instead of going through the 2s sensor-noise debounce.
     private val carSignalObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) {
+            update(debounce = false)
+        }
+    }
+
+    // The unit's own theme key flips once per switch: apply it immediately.
+    private val themeSignalObserver = object : ContentObserver(handler) {
         override fun onChange(selfChange: Boolean) {
             update(debounce = false)
         }
@@ -104,6 +112,10 @@ class AppThemeManager(
             context.contentResolver.unregisterContentObserver(carSignalObserver)
             isCarSignalObserverRegistered = false
         }
+        if (isThemeSignalObserverRegistered) {
+            context.contentResolver.unregisterContentObserver(themeSignalObserver)
+            isThemeSignalObserverRegistered = false
+        }
         handler.removeCallbacks(debounceRunnable)
     }
 
@@ -143,6 +155,22 @@ class AppThemeManager(
             }
         }
 
+        if (theme == Settings.AppTheme.SYSTEM_SIGNAL) {
+            if (!isThemeSignalObserverRegistered) {
+                settings.themeSignalProfile?.let { profile ->
+                    try {
+                        context.contentResolver.registerContentObserver(profile.uri(), false, themeSignalObserver)
+                        isThemeSignalObserverRegistered = true
+                    } catch (e: Exception) {
+                        AppLog.w("AppThemeManager: cannot observe ${profile.key}: ${e.message}")
+                    }
+                }
+            }
+        } else if (isThemeSignalObserverRegistered) {
+            context.contentResolver.unregisterContentObserver(themeSignalObserver)
+            isThemeSignalObserverRegistered = false
+        }
+
         if (theme == Settings.AppTheme.CAR_SIGNAL) {
             if (!isCarSignalObserverRegistered) {
                 context.contentResolver.registerContentObserver(
@@ -180,14 +208,20 @@ class AppThemeManager(
             }
             Settings.AppTheme.LIGHT_SENSOR -> {
                 if (currentLux >= 0) {
-                    val hyst = 10.0f
                     val currentIsNight = lastEmittedNight ?: false
-                    isNight = if (currentIsNight) {
-                        currentLux < (threshold + hyst)
-                    } else {
-                        currentLux < threshold
-                    }
-                    AppLog.d("AppThemeManager: LIGHT_SENSOR lux=$currentLux threshold=$threshold isNight=$isNight")
+                    isNight = LightSensorNightPolicy.resolveNight(
+                        smoothedLux = currentLux,
+                        currentlyNight = currentIsNight,
+                        thresholdLux = threshold,
+                        hysteresisPercent = settings.lightSensorHysteresisPercent,
+                    )
+                    AppLog.d(
+                        "AppThemeManager: LIGHT_SENSOR smoothedLux=%.1f threshold=%d hyst=%d%% isNight=%s",
+                        currentLux,
+                        threshold,
+                        settings.lightSensorHysteresisPercent,
+                        isNight,
+                    )
                 }
             }
             Settings.AppTheme.SCREEN_BRIGHTNESS -> {
@@ -208,12 +242,22 @@ class AppThemeManager(
                     SystemSettings.System.getInt(context.contentResolver, "car_mode")
                 } catch (_: Exception) { -1 }
                 if (carMode >= 0) {
-                    isNight = carMode != 0
-                    AppLog.d("AppThemeManager: CAR_SIGNAL car_mode=$carMode isNight=$isNight")
+                    isNight = settings.resolveCarSignalNight(carMode)
+                    AppLog.d("AppThemeManager: CAR_SIGNAL car_mode=$carMode invert=${settings.carSignalInvert} isNight=$isNight")
                 } else {
                     AppLog.w("AppThemeManager: CAR_SIGNAL key 'car_mode' not present; treating as day")
                     isNight = lastEmittedNight ?: false
                 }
+            }
+            Settings.AppTheme.SYSTEM_SIGNAL -> {
+                val profile = settings.themeSignalProfile
+                val value = profile?.read(context.contentResolver)
+                // A value the profile does not know falls back to the wallpaper's dark-theme hint,
+                // then to what is showing now.
+                val resolved = profile?.resolve(value)
+                    ?: ThemeSignalProfile.wallpaperIsDark(context).takeIf { profile != null }
+                isNight = resolved ?: lastEmittedNight ?: false
+                AppLog.d("AppThemeManager: SYSTEM_SIGNAL key=${profile?.key} value=$value resolved=$resolved isNight=$isNight")
             }
             Settings.AppTheme.AUTO_SUNRISE -> {
                 nightModeCalculator = NightMode(settings, true)
@@ -237,13 +281,19 @@ class AppThemeManager(
             else -> return
         }
 
-        if (debounce) {
+        val debounceDelayMs = if (settings.appTheme == Settings.AppTheme.LIGHT_SENSOR) {
+            LightSensorNightPolicy.delayMs(settings.lightSensorSwitchDelaySec)
+        } else {
+            2000L
+        }
+        if (debounce && debounceDelayMs > 0L) {
             if (pendingValue != isNight) {
                 pendingValue = isNight
                 handler.removeCallbacks(debounceRunnable)
-                handler.postDelayed(debounceRunnable, 2000)
+                handler.postDelayed(debounceRunnable, debounceDelayMs)
             }
         } else {
+            pendingValue = isNight
             handler.removeCallbacks(debounceRunnable)
             if (lastEmittedNight != isNight) {
                 lastEmittedNight = isNight
@@ -262,8 +312,9 @@ class AppThemeManager(
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor.type == Sensor.TYPE_LIGHT) {
             val newLux = event.values[0]
-            if (kotlin.math.abs(newLux - currentLux) >= 1.0f || isFirstSensorReading) {
-                currentLux = newLux
+            val smoothed = LightSensorNightPolicy.smoothLux(currentLux, newLux)
+            if (kotlin.math.abs(smoothed - currentLux) >= 1.0f || isFirstSensorReading) {
+                currentLux = smoothed
                 nightModeCalculator.currentLux = currentLux
                 if (isFirstSensorReading) {
                     isFirstSensorReading = false

@@ -2,6 +2,7 @@ package com.andrerinas.openheadunit.connection.wifi.modes.nativeaa
 
 import android.content.Context
 import android.os.SystemClock
+import com.andrerinas.openheadunit.App
 import com.andrerinas.openheadunit.connection.wifi.direct.GroupIdentityStability
 import com.andrerinas.openheadunit.aap.protocol.proto.Wireless
 import com.andrerinas.openheadunit.connection.wifi.direct.WifiBandCapability
@@ -49,6 +50,18 @@ class WppTcpServer(
     private val createServerSocket: () -> ServerSocket = { ServerSocket() },
     private val createTlsFactory: () -> SSLSocketFactory = { SslContextFactory.create(context).socketFactory },
     private val elapsedRealtime: () -> Long = { SystemClock.elapsedRealtime() },
+    /**
+     * The channel this unit can name. Injected so the exchange's contract tests can describe a unit
+     * that can name one, which no test Context can: [WifiBandCapability] reads a live group and a
+     * live station, and neither exists behind a mock.
+     */
+    private val resolveChannel: () -> WppSessionChannel = {
+        WppSessionChannelPolicy.resolve(
+            groupFrequencyMhz = WifiBandCapability.sessionFrequencyMhz(),
+            stationFrequencyMhz = WifiBandCapability.stationFrequencyMhz(context),
+            associated = WifiBandCapability.stationAssociated(context),
+        )
+    },
 ) {
 
     /** What the server needs from its owner, so it does not have to reach into the manager. */
@@ -91,6 +104,12 @@ class WppTcpServer(
 
         /** An endpoint went out on a served dial, so the phone now stores this network. */
         fun noteEndpointAdvertised(credentials: NativeNetworkCredentials)
+
+        /** True in "Always" and AUTO: an exchange sends Type 1 only for a phone the gate lets in. */
+        fun gatesOnPick(): Boolean = false
+
+        /** Whether the phone at [peerIp] with Bluetooth address [btAddress] may proceed now; [firstAsk] is the exchange's first ask. */
+        fun admitsPhone(btAddress: String?, peerIp: String?, firstAsk: Boolean = true): Boolean = true
     }
 
     companion object {
@@ -110,6 +129,12 @@ class WppTcpServer(
 
         /** How often the exchange services its timers. Matches the Bluetooth path. */
         private const val TICK_MS = 250L
+
+        /** The phone drops a channel it read nothing from for 10 s, and dials again at once. */
+        private const val KEEPALIVE_MS = 4_000L
+
+        /** How long a dial waits for our credentials to be read. Inside the phone's 10 s read limit. */
+        private const val ADMISSION_WAIT_MS = 8_000L
 
         /**
          * How long to wait for this head unit's own credentials before giving up.
@@ -191,8 +216,10 @@ class WppTcpServer(
                         break
                     }
                     val peer = socket.inetAddress
+                    var sameOpen = false
                     val admitted = synchronized(connections) {
-                        if (!isCurrentRun(generation) || connections.containsKey(peer) || connections.size >= MAX_CONTROL_PEERS) {
+                        sameOpen = connections.containsKey(peer)
+                        if (!isCurrentRun(generation) || sameOpen || connections.size >= MAX_CONTROL_PEERS) {
                             false
                         } else {
                             connections[peer] = socket
@@ -200,6 +227,7 @@ class WppTcpServer(
                         }
                     }
                     if (!admitted) {
+                        if (sameOpen) AppLog.i("WppTcpServer: a dial from ${peer.hostAddress} is closed: an exchange with it is still open")
                         try { socket.close() } catch (_: Exception) {}
                         continue
                     }
@@ -276,10 +304,25 @@ class WppTcpServer(
             // unsafe to be remembered by. Serving it hands out a name the next create replaces,
             // which it then retries instead of falling back to Bluetooth - fifteen minutes of it,
             // measured. See [WppTcpServePolicy].
-            // Read once: the exchange below is held to the network admitted here.
-            val admitted = callbacks.credentials()
+            // Credentials we have not read yet are our own state: a rejection would make the phone
+            // forget a good endpoint, where a close only makes it dial again.
+            // The value that ends the wait is the one the exchange below is held to.
+            val dialledAt = elapsedRealtime()
+            var read = callbacks.credentials()
+            while (read == null && !callbacks.projectionSessionUp() && isCurrentRun(generation) &&
+                elapsedRealtime() - dialledAt < ADMISSION_WAIT_MS) {
+                delay(TICK_MS)
+                read = callbacks.credentials()
+            }
+            val admitted = read
+            if (admitted == null && !callbacks.projectionSessionUp()) {
+                AppLog.i("WppTcpServer: our credentials are not read yet; closing this dial without a rejection")
+                return@withContext
+            }
             val identity = admitted?.identity ?: GroupIdentityStability.UNPROVEN
-            val decision = WppEndpointPolicy.decide(callbacks.strategy(), listeningPort, identity)
+            val decision = WppEndpointPolicy.decide(
+                callbacks.strategy(), listeningPort, identity
+            )
             val servesDial = WppTcpServePolicy.servesDial(decision)
             if (!servesDial && !callbacks.projectionSessionUp()) {
                 refuse(tls, decision, callbacks.projectionSessionUp(), identity)
@@ -303,7 +346,7 @@ class WppTcpServer(
             }
 
             if (servesDial && admitted != null) {
-                runExchange(output, inbound, generation, admitted)
+                runExchange(output, inbound, generation, admitted, tls.inetAddress?.hostAddress)
             } else {
                 // An active projection is not stranded on the withheld endpoint. Keep its
                 // control socket alive without sending setup or rejection messages. If the
@@ -322,6 +365,12 @@ class WppTcpServer(
             AppLog.i("WppTcpServer: session closed")
         }
     }
+
+    /**
+     * The channel this unit can name right now. It fills the channel list of the version request
+     * and gates nothing.
+     */
+    private fun resolveSessionChannel(): WppSessionChannel = resolveChannel()
 
     /**
      * Turns a dial away, and withdraws the endpoint that brought it here where that is safe.
@@ -391,8 +440,19 @@ class WppTcpServer(
         inbound: Channel<NativeAaHandshakeManager.ProtobufMessage>,
         generation: Long,
         admitted: NativeNetworkCredentials,
+        peerIp: String?,
     ) {
-        val session = WppHandshakeSession()
+        val gated = callbacks.gatesOnPick()
+        val session = WppHandshakeSession(gatesOnPick = gated)
+        // The phone's Bluetooth address from Type 5, the only identity a gated exchange has.
+        var phoneAddress: String? = null
+        // The first ask of an exchange is the dial; the ticks after it are not.
+        var asked = false
+        fun askGate(): Boolean {
+            val first = !asked
+            asked = true
+            return callbacks.admitsPhone(phoneAddress, peerIp, first)
+        }
         var stageEnteredAt = elapsedRealtime()
         var readerClosed = false
         // The network Type 1 sent the phone to, once it has.
@@ -414,10 +474,14 @@ class WppTcpServer(
             when (action) {
                 WppAction.SendVersionRequest -> {
                     val snapshot = admittedNetworkOrAbort("Type 4") ?: return
+                    // The channel only fills field 4. It never gates the endpoint: the phone
+                    // stores the endpoint first and answers -8 to a 2.4 GHz list as usual.
+                    val sessionChannel = resolveSessionChannel()
                     // The same rule as the Bluetooth path: an endpoint outlives the connection that
                     // carried it, so it only goes out for a network that will still be there.
-                    val endpoint = when (val decision =
-                        WppEndpointPolicy.decide(callbacks.strategy(), listeningPort, snapshot.identity)) {
+                    val endpoint = when (val decision = WppEndpointPolicy.decide(
+                        callbacks.strategy(), listeningPort, snapshot.identity
+                    )) {
                         is WppEndpointDecision.Withhold -> {
                             AppLog.i("WppTcpServer: not advertising WPP over TCP: ${decision.reason}")
                             null
@@ -428,8 +492,11 @@ class WppTcpServer(
                     }
                     AppLog.i("WppTcpServer: [TX] WifiVersionRequest (Type 4) v${WppHandshakeSession.WPP_VERSION_MAJOR}.${WppHandshakeSession.WPP_VERSION_MINOR}")
                     val channelType = WppChannelTypePolicy.forHeadUnit(WifiBandCapability.supports5Ghz(context))
-                    val channels = WppChannelListPolicy.forGroup(WifiBandCapability.sessionFrequencyMhz())
-                    AppLog.i("WppTcpServer: [TX] version request channel type=$channelType channels=$channels")
+                    val channels = WppSessionChannelPolicy.channelsFor(sessionChannel)
+                    AppLog.i(
+                        "WppTcpServer: [TX] version request channel type=$channelType channels=$channels" +
+                            if (channelType == null || channels.isEmpty()) " ($sessionChannel)" else ""
+                    )
                     send(output, WppMessages.versionRequest(callbacks.carInfo(), endpoint, channelType, channels).toByteArray(), WppMessageType.VERSION_REQUEST)
                 }
                 WppAction.SendStartRequest -> {
@@ -472,7 +539,8 @@ class WppTcpServer(
                     AppLog.w("WppTcpServer: handshake failed: ${action.reason} (phone silent=${action.phoneWasSilent})")
                 // The poke and the settling window belong to the Bluetooth path; over TCP the phone
                 // is already on our network, so there is nothing to wake and nothing to extend.
-                WppAction.ExtendSettle, WppAction.ResumePoke, is WppAction.Release -> {}
+                WppAction.ExtendSettle, WppAction.AwaitSession, WppAction.ResumePoke, is WppAction.Release -> {}
+                WppAction.AwaitPick -> AppLog.i("WppTcpServer: holding $peerIp: the driver has not picked this phone")
             }
         }
 
@@ -524,6 +592,18 @@ class WppTcpServer(
 
             if (msg != null) {
                 val status = parseStatus(msg)
+                var pickedNow = false
+                if (gated && msg.type == WppMessageType.VERSION_RESPONSE) {
+                    phoneAddress = parseDeviceAddress(msg)
+                    pickedNow = askGate()
+                    // Presence only: the address itself is never logged.
+                    AppLog.i(
+                        "WppTcpServer: [RX] WifiVersionResponse device_info address=" +
+                            "${if (phoneAddress != null) "present" else "absent"} picked=${if (pickedNow) "yes" else "no"}"
+                    )
+                }
+                // Picked first: a picked phone then never enters AWAIT_PICK or logs "holding".
+                if (pickedNow) feed(WppEvent.Picked)
                 AppLog.i(
                     "WppTcpServer: [RX] Type ${msg.type} (${msg.payload.size} bytes)" +
                         if (status != null) " status=${WppStatus.describe(status)}" else ""
@@ -534,6 +614,16 @@ class WppTcpServer(
 
             val waitedInStage = elapsedRealtime() - stageEnteredAt
 
+            if (session.stage == WppStage.AWAIT_PICK) {
+                if (readerClosed) {
+                    feed(WppEvent.PeerClosed)
+                    continue
+                }
+                if (askGate()) {
+                    feed(WppEvent.Picked)
+                    continue
+                }
+            }
             if (session.stage == WppStage.AWAIT_CREDENTIALS) {
                 if (callbacks.credentials() != null) {
                     feed(WppEvent.CredentialsReady)
@@ -547,7 +637,7 @@ class WppTcpServer(
             if (timeout != null && waitedInStage >= timeout) {
                 // SETTLING ends on its own event; it ignores StageTimeout, so feeding that one here
                 // left a settled exchange waiting forever, holding this peer's reservation with it.
-                feed(if (session.stage == WppStage.SETTLING) WppEvent.SettleTimeout else WppEvent.StageTimeout)
+                feed(if (session.awaitsSession) WppEvent.SettleTimeout else WppEvent.StageTimeout)
                 continue
             }
             // Nothing left to wait for: the phone has gone and this stage has no deadline to end
@@ -565,14 +655,19 @@ class WppTcpServer(
         if (session.stage == WppStage.DONE && !readerClosed) holdOpen(output, inbound, generation)
     }
 
+    /** The phone's Bluetooth address from a Type 5, or null when it sent none or the message is unreadable. */
+    private fun parseDeviceAddress(msg: NativeAaHandshakeManager.ProtobufMessage): String? = try {
+        Wireless.WifiVersionResponse.parseFrom(msg.payload).let { v ->
+            if (v.hasDeviceInfo() && v.deviceInfo.hasBluetoothAddress()) v.deviceInfo.bluetoothAddress.takeIf { it.isNotEmpty() } else null
+        }
+    } catch (_: Exception) { null }
+
     /**
      * Holds the control channel open once the handshake is done, answering the phone's pings.
      *
-     * WPP pings are the phone's to send: Android Auto's own dispatcher lists WifiPingRequest among
-     * the messages it does not expect to receive, so we answer pings and never open with one. 17.5
-     * sends none over TCP and drops the channel about ten seconds after the exchange, which costs
-     * nothing because projection has its own connection; we hold it anyway, because a build that
-     * does ping counts the answers as a health check and reads our closing as a failure.
+     * A phone that answered -8 never pings, so silence here makes it dial again every 10 s for the
+     * whole session. An unasked ping response stops that: the phone only counts it. A ping request
+     * is a message it does not expect, and a version request would restart its setup.
      */
     private suspend fun holdOpen(
         output: OutputStream,
@@ -581,13 +676,22 @@ class WppTcpServer(
     ) {
         AppLog.i("WppTcpServer: holding the control channel open for the session")
         var pings = 0
+        var lastSentAt = elapsedRealtime()
+        var keepalives = 0
         while (isCurrentRun(generation) && callbacks.projectionSessionUp()) {
             val result = inbound.tryReceive()
             val msg = result.getOrNull()
             if (msg == null) {
                 if (result.isClosed) {
-                    AppLog.i("WppTcpServer: the phone closed the control channel after $pings pings")
+                    AppLog.i("WppTcpServer: the phone closed the control channel after $pings pings and $keepalives keepalives")
                     return
+                }
+                if (elapsedRealtime() - lastSentAt >= KEEPALIVE_MS) {
+                    val alive = Wireless.WifiPingResponse.newBuilder().setTimestamp(System.currentTimeMillis()).build()
+                    output.write(WppFraming.encodeFrame(alive.toByteArray(), WppMessageType.PING_RESPONSE))
+                    output.flush()
+                    lastSentAt = elapsedRealtime()
+                    keepalives++
                 }
                 delay(TICK_MS)
                 continue
@@ -597,11 +701,12 @@ class WppTcpServer(
                 // Quietly: one line per ping for the length of a drive is not worth reading.
                 output.write(WppFraming.encodeFrame(msg.payload, WppMessageType.PING_RESPONSE))
                 output.flush()
+                lastSentAt = elapsedRealtime()
             } else {
                 AppLog.i("WppTcpServer: [RX] Type ${msg.type} after the handshake (${msg.payload.size} bytes)")
             }
         }
-        AppLog.i("WppTcpServer: the session ended; closing the control channel after $pings pings")
+        AppLog.i("WppTcpServer: the session ended; closing the control channel after $pings pings and $keepalives keepalives")
     }
 
     /** The exception and everything under it, so one log line carries the whole chain. */

@@ -17,9 +17,11 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
+import com.andrerinas.openheadunit.aap.InboundRateMonitor
 import com.andrerinas.openheadunit.utils.AppLog
 import com.andrerinas.openheadunit.utils.Settings
 import java.io.File
+import java.io.FileNotFoundException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,13 +33,20 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class PerformanceOverlay(
     private val settings: Settings,
-    private val lastFrameRenderedMs: () -> Long
+    private val lastFrameRenderedMs: () -> Long,
+    private val inboundTotals: () -> InboundRateMonitor.Totals?,
+    private val inboundWindowEdge: () -> InboundRateMonitor.Totals?
 ) {
     private var textView: TextView? = null
     private var currentFps: Int? = null
     private var released = false
     private var fields = emptySet<PerformanceOverlayField>()
     private var sources = emptySet<PerformanceOverlaySource>()
+    private var config = OverlayConfig(emptySet(), Settings.OverlayPosition.LEFT)
+    private var order = PerformanceOverlayPolicy.DEFAULT_ORDER
+    private var previousTotals: InboundRateMonitor.Totals? = null
+    private var previousTotalsAtMs = 0L
+    private var heldEdge: InboundRateMonitor.Totals? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val sampler = PerformanceSampler()
@@ -62,41 +71,56 @@ class PerformanceOverlay(
 
     fun attachTo(container: FrameLayout) {
         if (textView != null) return
-        fields = settings.overlayFields
+        config = storedConfig()
+        fields = config.fields
+        order = config.order
         sources = PerformanceOverlayPolicy.sampling(fields)
         sampler.appContext = container.context.applicationContext
-        AppLog.i("PerformanceOverlay: ${PerformanceOverlayPolicy.describe(fields)}")
-        val view = TextView(container.context).apply {
-            setTextColor(Color.YELLOW)
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-            setBackgroundColor(Color.parseColor("#80000000"))
-            setPadding(10, 5, 10, 5)
-            text = PerformanceOverlayPolicy.format(fields, null, null, null, null, null, null)
-            // An empty text view still draws its padding and background, so strip both.
-            if (PerformanceOverlayPolicy.isEmpty(fields)) {
-                setBackgroundColor(Color.TRANSPARENT)
-                setPadding(0, 0, 0, 0)
-            }
-            // Lift it above everything. Only from API 21, which is why bringToFront exists below.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                elevation = 100f
-                translationZ = 100f
-            }
-            if (settings.hudMirroring) {
-                scaleX = -1.0f
-            }
-        }
-        val onRight = settings.overlayPosition == Settings.OverlayPosition.RIGHT
-        val params = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.TOP or if (onRight) Gravity.END else Gravity.START
-            if (onRight) setMargins(0, 20, 20, 0) else setMargins(20, 20, 0, 0)
-        }
+        logConfig()
+        val view = newView(container.context, settings.hudMirroring)
+        applyStyle(view, fields, order)
         textView = view
-        container.addView(view, params)
+        container.addView(view, layoutParamsFor(config.position))
+        // The text width changes each second and the container can resize, so place on each layout.
+        container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            place(view, config.position, config.xPercent, config.yPercent)
+        }
+    }
+
+    private fun storedConfig() = OverlayConfig(
+        settings.overlayFields, settings.overlayPosition, settings.overlayOrder,
+        settings.overlayXPercent, settings.overlayYPercent
+    )
+
+    private fun logConfig() {
+        AppLog.i(
+            "PerformanceOverlay: " + PerformanceOverlayPolicy.describe(
+                config.fields, config.position, config.order, config.xPercent, config.yPercent
+            )
+        )
+    }
+
+    /** Applies the stored lines and place to a built overlay; does nothing when they match. */
+    fun reload() {
+        val view = textView ?: return
+        val stored = storedConfig()
+        if (!PerformanceOverlayPolicy.needsReload(config, stored)) return
+        config = stored
+        fields = stored.fields
+        order = stored.order
+        sources = PerformanceOverlayPolicy.sampling(fields)
+        logConfig()
+        applyStyle(view, fields, order)
+        // Requests a layout, which places a custom box.
+        view.layoutParams = layoutParamsFor(stored.position)
+        if (PerformanceOverlayPolicy.tickWanted(fields, view.visibility == View.VISIBLE)) start() else stop()
+    }
+
+    fun hide() {
+        val view = textView ?: return
+        if (view.visibility == View.VISIBLE) AppLog.i("PerformanceOverlay: hidden")
+        view.visibility = View.GONE
+        stop()
     }
 
     /**
@@ -117,6 +141,8 @@ class PerformanceOverlay(
 
     fun start() {
         handler.removeCallbacks(tick)
+        previousTotals = null
+        heldEdge = null
         if (PerformanceOverlayPolicy.isEmpty(fields)) return
         tick.run()
     }
@@ -131,7 +157,31 @@ class PerformanceOverlay(
         executor.shutdownNow()
     }
 
+    /** Main thread. The rate since the previous tick, and one log line per closed monitor window. */
+    private fun readLinkRate(): LinkRate? {
+        if (PerformanceOverlayField.BITRATE !in fields) return null
+        val nowMs = SystemClock.elapsedRealtime()
+        val current = inboundTotals()
+        val rate = PerformanceOverlayPolicy.linkRate(previousTotals, current, nowMs - previousTotalsAtMs)
+        previousTotals = current
+        previousTotalsAtMs = nowMs
+        val edge = inboundWindowEdge()
+        val held = heldEdge
+        if (edge != null && edge != held) {
+            if (held != null) {
+                AppLog.i(
+                    "PerformanceOverlay: " + PerformanceOverlayPolicy.linkLogLine(
+                        PerformanceOverlayPolicy.windowRate(held, edge), edge.atMs - held.atMs
+                    )
+                )
+            }
+            heldEdge = edge
+        }
+        return rate
+    }
+
     private fun requestUpdate() {
+        val linkSnapshot = readLinkRate()
         if (!sampleInFlight.compareAndSet(false, true)) return
 
         val fpsSnapshot = currentFps
@@ -139,7 +189,7 @@ class PerformanceOverlay(
         try {
             executor.execute {
                 try {
-                    val text = buildText(fpsSnapshot, lastFrameSnapshot)
+                    val text = buildText(fpsSnapshot, lastFrameSnapshot, linkSnapshot)
                     handler.post {
                         if (!released && textView?.visibility == View.VISIBLE) {
                             textView?.text = text
@@ -156,7 +206,7 @@ class PerformanceOverlay(
         }
     }
 
-    private fun buildText(fpsSnapshot: Int?, lastFrameSnapshot: Long): String {
+    private fun buildText(fpsSnapshot: Int?, lastFrameSnapshot: Long, link: LinkRate?): String {
         val metrics = sampler.sample(sources)
         val frameAgeMs = if (lastFrameSnapshot > 0L) {
             SystemClock.elapsedRealtime() - lastFrameSnapshot
@@ -165,8 +215,67 @@ class PerformanceOverlay(
         }
         return PerformanceOverlayPolicy.format(
             fields, fpsSnapshot, metrics.appCpuPercent, metrics.totalCpuPercent,
-            metrics.loadAverage, metrics.temperatureC, frameAgeMs, metrics.device
+            metrics.loadAverage, metrics.temperatureC, frameAgeMs, metrics.device, link, order,
+            metrics.batteryTemperatureC
         )
+    }
+
+    /** The view and its placement, shared with the preview on the position screen. */
+    companion object {
+        fun newView(context: Context, mirrored: Boolean): TextView = TextView(context).apply {
+            setTextColor(Color.YELLOW)
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            // Lift it above everything. Only from API 21, which is why bringToFront exists.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                elevation = 100f
+                translationZ = 100f
+            }
+            if (mirrored) {
+                scaleX = -1.0f
+            }
+        }
+
+        fun applyStyle(view: TextView, fields: Set<PerformanceOverlayField>, order: List<PerformanceOverlayField>) {
+            view.setBackgroundColor(Color.parseColor("#80000000"))
+            view.setPadding(10, 5, 10, 5)
+            view.text = PerformanceOverlayPolicy.format(fields, null, null, null, null, null, null, order = order)
+            // An empty text view still draws its padding and background, so strip both.
+            if (PerformanceOverlayPolicy.isEmpty(fields)) {
+                view.setBackgroundColor(Color.TRANSPARENT)
+                view.setPadding(0, 0, 0, 0)
+            }
+        }
+
+        fun layoutParamsFor(position: Settings.OverlayPosition) = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            when (position) {
+                Settings.OverlayPosition.LEFT -> {
+                    gravity = Gravity.TOP or Gravity.START
+                    setMargins(20, 20, 0, 0)
+                }
+                Settings.OverlayPosition.RIGHT -> {
+                    gravity = Gravity.TOP or Gravity.END
+                    setMargins(0, 20, 20, 0)
+                }
+                // Absolute left: place() measures X from that edge in every language.
+                Settings.OverlayPosition.CUSTOM -> gravity = Gravity.TOP or Gravity.LEFT
+            }
+        }
+
+        /** Call after a layout. Translation asks for no new layout, so this cannot loop. */
+        fun place(view: View, position: Settings.OverlayPosition, xPercent: Int, yPercent: Int) {
+            val parent = view.parent as? View ?: return
+            val custom = position == Settings.OverlayPosition.CUSTOM
+            view.translationX = if (!custom) 0f else PerformanceOverlayPolicy.placePx(
+                xPercent, parent.width - parent.paddingLeft - parent.paddingRight, view.width
+            ).toFloat()
+            view.translationY = if (!custom) 0f else PerformanceOverlayPolicy.placePx(
+                yPercent, parent.height - parent.paddingTop - parent.paddingBottom, view.height
+            ).toFloat()
+        }
     }
 
     private class PerformanceSampler {
@@ -180,6 +289,7 @@ class PerformanceOverlay(
             val totalCpuPercent: Int?,
             val loadAverage: Double?,
             val temperatureC: Int?,
+            val batteryTemperatureC: Int?,
             val device: DeviceReadings
         )
 
@@ -190,11 +300,16 @@ class PerformanceOverlay(
         private var previousTotalCpu: TotalCpuSnapshot? = null
         private var previousProcessCpuMs: Long? = null
         private var previousElapsedMs: Long? = null
+        private val idleReader = CpuIdleReader()
+        private val idleMeter = IdleCpuMeter()
+        private var sourcesLogged = false
+        private var samplesWithoutTotal = 0
 
         fun sample(sources: Set<PerformanceOverlaySource>): Metrics {
             var appCpu: Int? = null
             var totalCpu: Int? = null
             var load: Double? = null
+            var cpuSource: String? = null
             if (PerformanceOverlaySource.CPU in sources) {
                 val nowElapsedMs = SystemClock.elapsedRealtime()
                 val nowProcessCpuMs = android.os.Process.getElapsedCpuTime()
@@ -220,23 +335,58 @@ class PerformanceOverlay(
                         currentTotalCpu.idleJiffies - previousTotal.idleJiffies
                     )
                 }
-                load = readLoadAverage()
+                // uptimeMillis, not elapsedRealtime: the idle counters stand still in suspend.
+                if (currentTotalCpu == null) {
+                    totalCpu = idleMeter.sample(idleReader.read(), SystemClock.uptimeMillis(), appCpu)
+                }
+                if (currentTotalCpu != null) cpuSource = "/proc/stat"
+                else if (totalCpu != null) cpuSource = "idle time"
+                if (totalCpu == null) load = readLoadAverage()
+                // The first sample has no delta, so it cannot tell which source will answer.
+                if (previousProcess == null) cpuSource = null
+                // The idle meter can need a few samples, so the log waits before it names a lesser source.
+                else if (cpuSource == null && ++samplesWithoutTotal > 10) cpuSource = if (load != null) "load average" else "none"
             }
-            val temp = if (PerformanceOverlaySource.TEMP in sources) readTemperatureC() else null
-            return Metrics(appCpu, totalCpu, load, temp, readDevice(sources))
+            // One sticky read serves both the temperature fallback and the battery line.
+            val battery by lazy { readBattery() }
+            var temp: Int? = null
+            var batteryTemp: Int? = null
+            var tempSource: String? = null
+            if (PerformanceOverlaySource.TEMP in sources) {
+                temp = readTemperatureC()
+                if (temp == null) {
+                    batteryTemp = PerformanceOverlayPolicy.batteryTemperatureC(
+                        battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+                    )
+                }
+                tempSource = if (temp != null) "sensors" else if (batteryTemp != null) "battery" else "none"
+            }
+            logSources(tempSource, cpuSource, PerformanceOverlaySource.CPU in sources)
+            return Metrics(appCpu, totalCpu, load, temp, batteryTemp, readDevice(sources) { battery })
         }
 
-        private fun readDevice(sources: Set<PerformanceOverlaySource>): DeviceReadings {
+        // Once, so a reporter's log shows where the two figures come from.
+        private fun logSources(temperature: String?, cpu: String?, cpuWanted: Boolean) {
+            if (sourcesLogged || (cpuWanted && cpu == null)) return
+            val parts = listOfNotNull(temperature?.let { "temperature from $it" }, cpu?.let { "cpu from $it" })
+            if (parts.isEmpty()) return
+            sourcesLogged = true
+            AppLog.i("PerformanceOverlay: ${parts.joinToString(", ")}")
+        }
+
+        // A null receiver only reads the sticky broadcast, so nothing is left registered.
+        private fun readBattery(): Intent? = try {
+            appContext?.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        } catch (e: Exception) {
+            null
+        }
+
+        private fun readDevice(sources: Set<PerformanceOverlaySource>, readSticky: () -> Intent?): DeviceReadings {
             val context = appContext ?: return DeviceReadings()
             var percent: Int? = null
             var plugged = false
             if (PerformanceOverlaySource.BATTERY in sources) {
-                // A null receiver only reads the sticky broadcast, so nothing is left registered.
-                val battery = try {
-                    context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                } catch (e: Exception) {
-                    null
-                }
+                val battery = readSticky()
                 if (battery != null) {
                     percent = PerformanceOverlayPolicy.batteryPercent(
                         battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1),
@@ -269,17 +419,21 @@ class PerformanceOverlay(
             null
         }
 
+        private val totalCpuRefusals = RefusalCount()
+
         private fun readTotalCpuSnapshot(): TotalCpuSnapshot? {
+            if (totalCpuRefusals.closed) return null
             return try {
                 val cpuLine = File("/proc/stat").useLines { lines ->
                     lines.firstOrNull { it.startsWith("cpu ") }
-                } ?: return null
+                }.also { totalCpuRefusals.read(false) } ?: return null
                 val cpuValues = cpuLine.trim().split(Regex("\\s+")).drop(1).mapNotNull { it.toLongOrNull() }
                 if (cpuValues.size < 5) return null
                 val idle = cpuValues.getOrElse(3) { 0L } + cpuValues.getOrElse(4) { 0L }
                 val total = cpuValues.take(8).sum()
                 TotalCpuSnapshot(total, idle)
             } catch (e: Exception) {
+                totalCpuRefusals.read(true)
                 null
             }
         }
@@ -303,21 +457,41 @@ class PerformanceOverlay(
             }
         }
 
+        // A zone's type does not change, so one good read lasts the sampler.
+        private val zoneTypes = HashMap<String, String>()
+
+        private fun zoneType(zone: File): String? = zoneTypes[zone.name] ?: try {
+            zone.resolve("type").readText().trim().also { zoneTypes[zone.name] = it }
+        } catch (e: Exception) {
+            null
+        }
+
+        private val thermalRefusals = RefusalCount()
+
         // Each zone is read on its own: some SoCs register a zone whose temp answers EINVAL, and
         // one of those used to throw out of the scan and discard every zone that did answer.
         private fun readTemperatureC(): Int? {
+            if (thermalRefusals.closed) return null
             return try {
-                val thermalRoot = File("/sys/class/thermal")
-                val raw = thermalRoot.listFiles()
-                    ?.filter { it.name.startsWith("thermal_zone") }
-                    ?.map { zone ->
+                val listed = File("/sys/class/thermal").listFiles()
+                var reads = 0
+                var refused = 0
+                val raw = listed.orEmpty()
+                    .filter { it.name.startsWith("thermal_zone") }
+                    .filter { PerformanceOverlayPolicy.isTemperatureZone(zoneType(it)) }
+                    .map { zone ->
+                        reads++
                         try {
                             zone.resolve("temp").readText().trim().toIntOrNull()
+                        } catch (e: FileNotFoundException) {
+                            // A refused open. A driver that answers EINVAL or EAGAIN is not closed.
+                            refused++
+                            null
                         } catch (e: Exception) {
                             null
                         }
                     }
-                    .orEmpty()
+                thermalRefusals.read(PerformanceOverlayPolicy.stopThermalScan(listed != null, reads, refused))
                 PerformanceOverlayPolicy.temperatureC(raw)
             } catch (e: Exception) {
                 null

@@ -8,6 +8,7 @@ import androidx.core.content.ContextCompat
 import android.os.Bundle
 import android.view.View
 import androidx.activity.enableEdgeToEdge
+import androidx.navigation.NavController
 import androidx.navigation.fragment.NavHostFragment
 import android.content.res.Configuration
 import android.os.Build
@@ -15,6 +16,9 @@ import com.andrerinas.openheadunit.App
 import com.andrerinas.openheadunit.R
 import com.andrerinas.openheadunit.aap.AapService
 import com.andrerinas.openheadunit.app.BaseActivity
+import com.andrerinas.openheadunit.app.ProjectionRaiseGate
+import com.andrerinas.openheadunit.app.ProjectionCoverPolicy
+import com.andrerinas.openheadunit.utils.AppLog
 import com.andrerinas.openheadunit.utils.Settings
 import com.andrerinas.openheadunit.utils.SystemUI
 
@@ -24,6 +28,8 @@ class SettingsActivity : BaseActivity() {
     // not completion: releasing the connection hold there can raise AA over a permission prompt.
     private var externalSetupPending = false
     private var externalSetupGeneration = 0L
+    // The leave hint comes right before the pause it explains; that pause takes it.
+    private var userLeftDeliberately = false
     private val visibilityOwner = Any()
     // The external activity does not deliver our onUserLeaveHint when Home is pressed.
     // Listen for system Home/task-switcher/screen-off while this visit exists, including while stopped.
@@ -121,18 +127,39 @@ class SettingsActivity : BaseActivity() {
         }
         requestedOrientation = appSettings.screenOrientation.androidOrientation
 
+        // A fresh open starts at the top; only a recreate carries the list position over.
+        if (savedInstanceState == null) SettingsFragment.carriedScroll = null
+
         setContentView(R.layout.activity_settings)
 
         val navHostFragment = supportFragmentManager.findFragmentById(R.id.settings_nav_host) as NavHostFragment
         val navController = navHostFragment.navController
 
+        // A rebuild keeps the stack the nav host restored: setting a graph again would pop it.
+        val restored = savedInstanceState != null &&
+            runCatching { navController.getBackStackEntry(R.id.settingsFragment) }.isSuccess
+        if (restored) {
+            // The XML graph starts at home, which Up from the settings list would relaunch.
+            navController.graph.startDestination = R.id.settingsFragment
+        } else {
+            openStartScreen(navController, savedInstanceState)
+        }
+
+        val root = findViewById<View>(R.id.settings_nav_host)
+        // Never the projection: this window has a search box and its own decor, so its content area
+        // is not the canvas the video is drawn into.
+        SystemUI.apply(window, root, appSettings.fullscreenMode, notesCanvas = false)
+        SystemUI.keepLegacyBarsHidden(window, appSettings.fullscreenMode)
+    }
+
+    private fun openStartScreen(navController: NavController, savedInstanceState: Bundle?) {
         // Set the start destination to settingsFragment instead of homeFragment
         val navGraph = navController.navInflater.inflate(R.navigation.nav_graph)
         navGraph.startDestination = R.id.settingsFragment
         navController.graph = navGraph
 
         // Open a specific sub-screen when requested (e.g. from the onboarding wizard),
-        // otherwise restore the sub-screen after recreate() (e.g. theme change from DarkModeFragment)
+        // otherwise the saved one if the nav host restored nothing.
         val requestedDestination = intent?.getIntExtra(EXTRA_DESTINATION, 0) ?: 0
         val restoredDestination = if (requestedDestination != 0) requestedDestination
             else savedInstanceState?.getInt(KEY_CURRENT_DESTINATION, 0) ?: 0
@@ -141,12 +168,6 @@ class SettingsActivity : BaseActivity() {
                 navController.navigate(restoredDestination)
             } catch (_: Exception) {}
         }
-
-        val root = findViewById<View>(R.id.settings_nav_host)
-        // Never the projection: this window has a search box and its own decor, so its content area
-        // is not the canvas the video is drawn into.
-        SystemUI.apply(window, root, appSettings.fullscreenMode, notesCanvas = false)
-        SystemUI.keepLegacyBarsHidden(window, appSettings.fullscreenMode)
     }
 
     override fun onStart() {
@@ -172,6 +193,30 @@ class SettingsActivity : BaseActivity() {
         AapService.instance?.onSettingsScreenChanged(inForeground = true)
     }
 
+    override fun onUserLeaveHint() {
+        userLeftDeliberately = true
+        super.onUserLeaveHint()
+    }
+
+    /** Reads and clears the leave hint, then decides whether this pause raises the projection. */
+    internal fun takePauseRaise(
+        sessionConnected: Boolean,
+        selfMode: Boolean,
+        callRaiseEnabled: Boolean,
+        coverPause: (userLeft: Boolean) -> Boolean,
+    ): Boolean {
+        val userLeft = userLeftDeliberately
+        userLeftDeliberately = false
+        val covered = coverPause(userLeft)
+        val raises = ProjectionCoverPolicy.raisesAfterSettingsPause(
+            sessionConnected, covered, selfMode, callRaiseEnabled
+        )
+        if (sessionConnected && !raises) {
+            AppLog.i("SettingsActivity: covered by another app without a user leave, not raising the projection")
+        }
+        return raises
+    }
+
     override fun onPause() {
         super.onPause()
         if ((!externalSetupPending || isFinishing) && currentVisibilityOwner === visibilityOwner) {
@@ -179,9 +224,16 @@ class SettingsActivity : BaseActivity() {
             isForeground = false
             // After the flag: launchAapProjectionActivity() reads it before raising projection.
             AapService.instance?.onSettingsScreenChanged(inForeground = false)
-            if (App.provide(this).commManager.isConnected) {
+            val raise = takePauseRaise(
+                sessionConnected = App.provide(this).commManager.isConnected,
+                selfMode = AapService.instance?.isSelfModeActive() == true,
+                callRaiseEnabled = Settings(this).raiseProjectionDuringCall,
+            ) { ProjectionRaiseGate.isCoverPause(this, it) }
+            if (raise) {
                 sendBroadcast(Intent(AapService.ACTION_RAISE_PROJECTION).apply { setPackage(packageName) })
             }
+        } else {
+            userLeftDeliberately = false
         }
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
         currentFocus?.let { v ->

@@ -58,11 +58,16 @@ class ProjectionActivityRequest: Intent(action) {
 
 /**
  * Broadcast sent when Open Headunit receives navigation updates from Android Auto
- * (from any nav app: Google Maps, Yandex Maps, etc.). Do not setPackage() — implicit broadcast
- * so any app can receive by registering for [action] with RECEIVER_EXPORTED.
+ * (from any nav app: Google Maps, Yandex Maps, etc.).
  *
- * Other apps: registerReceiver(receiver, IntentFilter(NavigationUpdateIntent.action), RECEIVER_EXPORTED)
- * No special permission required.
+ * Two delivery paths exist:
+ * 1. **Guarded implicit broadcast (all builds):** sent with `sendBroadcast(intent, BROADCAST_PERMISSION)`
+ *    and no `setPackage()`. Receivers must be signed with the same key and request
+ *    [BROADCAST_PERMISSION] (`<uses-permission>`).
+ * 2. **Per-package opt-in copies (GitHub build only):** apps explicitly selected by the user under
+ *    Settings → Navigation → "Share navigation with apps" each receive an explicit `setPackage()`
+ *    copy without [BROADCAST_PERMISSION]; those apps only need to register for [action] with
+ *    `RECEIVER_EXPORTED`.
  *
  * @param nextEventType **Deprecated (legacy):** wire values for AA `NextTurnDetail.NextEvent` (see [EXTRA_NEXT_EVENT_TYPE]).
  *   Mapped from instrument-cluster `NavigationManeuver` when the old message is absent; scheduled for removal — migrate
@@ -85,13 +90,15 @@ class NavigationUpdateIntent(
     totalDistanceMeters: Int? = null,
     totalTimeSeconds: Long? = null,
     estimatedArrival: String? = null,
-    currentRoad: String = ""
+    currentRoad: String = "",
+    destination: String = ""
 ) : Intent(action) {
     init {
         putExtra(EXTRA_DISTANCE_METERS, distanceMeters?.takeIf { it >= 0 } ?: -1)
         putExtra(EXTRA_TIME_SECONDS, timeSeconds?.takeIf { it >= 0 } ?: -1)
         putExtra(EXTRA_ROAD, road.ifBlank { "" })
         putExtra(EXTRA_CURRENT_ROAD, currentRoad.ifBlank { "" })
+        putExtra(EXTRA_DESTINATION, destination.ifBlank { "" })
         putExtra(EXTRA_NEXT_EVENT_TYPE, nextEventType.coerceIn(0, 31))
         putExtra(EXTRA_ACTION_TEXT, actionText.ifBlank { "" })
         putExtra(EXTRA_TURN_SIDE, turnSide?.coerceIn(1, 3) ?: TURN_SIDE_UNSPECIFIED)
@@ -116,6 +123,12 @@ class NavigationUpdateIntent(
 
         /** Road the car is on now, or empty when the nav app does not name it. */
         const val EXTRA_CURRENT_ROAD = "current_road"
+
+        /**
+         * Where the route goes, as the nav app words it (the address of the first destination in
+         * instrument-cluster `NavigationState`), or empty when it does not say.
+         */
+        const val EXTRA_DESTINATION = "destination"
 
         /**
          * Legacy extra: NextTurnDetail.NextEvent wire values (0…19).
@@ -161,6 +174,10 @@ class NavigationUpdateIntent(
          * Signature-level permission required to receive or send [NavigationUpdateIntent] broadcasts.
          * Senders must call sendBroadcast(intent, BROADCAST_PERMISSION).
          * Receivers must request this permission using <uses-permission> and should enforce it in their manifest declaration.
+         *
+         * In the github build the user can also name apps in Settings ("Share navigation with
+         * apps"). Each named app gets its own copy addressed to its package with `setPackage()`,
+         * without this permission and with the same extras. An app that is not named gets nothing.
          */
         const val BROADCAST_PERMISSION = "${HeadUnit.packageName}.permission.NAVIGATION_UPDATE"
     }
@@ -179,6 +196,10 @@ object HeadUnitCommand {
     // Control. Open to any caller, like the OEM key receivers already are.
     const val ACTION_CONNECT = "$PREFIX.ACTION_CONNECT"
     const val ACTION_DISCONNECT = "$PREFIX.ACTION_DISCONNECT"
+    /** Turns the screen on. Does not unlock it. */
+    const val ACTION_SCREEN_ON = "$PREFIX.ACTION_SCREEN_ON"
+    /** Turns the screen off. Needs the device admin grant in Settings, and never unlocks. */
+    const val ACTION_SCREEN_OFF = "$PREFIX.ACTION_SCREEN_OFF"
     const val ACTION_START_SELF_MODE = "$PREFIX.ACTION_START_SELF_MODE"
     /**
      * Ends the session and stops the service. The public name, which the shortcuts and existing
@@ -207,8 +228,8 @@ object HeadUnitCommand {
     const val ACTION_END_SESSION_STAY_ARMED = "$PREFIX.ACTION_END_SESSION_STAY_ARMED"
 
     /**
-     * Wakes the phone named by [EXTRA_MAC] for Native AA. Without a MAC it is the main screen's WiFi
-     * button on a unit whose Bluetooth is an external module, and inert on any other unit.
+     * Wakes the phone named by [EXTRA_PHONE_MAC], [EXTRA_MAC] or [EXTRA_DEVICE_NAME], in that order,
+     * for Native AA. With none it is the main screen's WiFi button on an external-module unit.
      */
     const val ACTION_NATIVE_AA_POKE = "$PREFIX.ACTION_NATIVE_AA_POKE"
 
@@ -252,8 +273,14 @@ object HeadUnitCommand {
     /** `day`, `night` or `auto` for [ACTION_SET_NIGHT_MODE]. */
     const val EXTRA_STATE = "state"
 
-    /** Bluetooth MAC for [ACTION_NATIVE_AA_POKE]; optional, see there. */
+    /** Older spelling of [EXTRA_PHONE_MAC], kept for [ACTION_NATIVE_AA_POKE]. */
     const val EXTRA_MAC = "extra_mac"
+
+    /** Bluetooth MAC of the phone to wake, for [ACTION_CONNECT] and [ACTION_NATIVE_AA_POKE]. */
+    const val EXTRA_PHONE_MAC = "mac"
+
+    /** Paired phone name (or its alias) to wake, for [ACTION_CONNECT] and [ACTION_NATIVE_AA_POKE]. */
+    const val EXTRA_DEVICE_NAME = "device_name"
 
     /** Google Nearby endpoint for [ACTION_NEARBY_CONNECT]. */
     const val EXTRA_ENDPOINT_ID = "extra_endpoint_id"

@@ -11,7 +11,7 @@ internal class AapReadSingleMessage(
     connection: ProjectionConnection,
     ssl: AapSsl,
     handler: AapMessageHandler,
-    onVideoRunHoled: (discardAssembledUnit: Boolean) -> Unit = {},
+    onVideoRunHoled: (channel: Int, discardAssembledUnit: Boolean) -> Unit = { _, _ -> },
     faultInjector: VideoFaultInjector? = null,
     private val captureTiming: () -> Boolean = { false },
     private val onSlowRead: (TransportReadTiming, Long) -> Unit = { _, _ -> },
@@ -70,6 +70,13 @@ internal class AapReadSingleMessage(
                 onPeerClose()
                 AppLog.i("AapRead: Magic Garbage detected in header. Clean disconnect.")
                 return -2
+            }
+
+            if (AapReadRecoveryPolicy.afterHeaderDecoded(recvHeader.flags) !=
+                AapReadRecoveryPolicy.Outcome.CONTINUE
+            ) {
+                AppLog.e(AapReadRecoveryPolicy.headerDesyncMessage(recvHeader.chan, recvHeader.flags))
+                return -1
             }
 
             // Only a first fragment carries the total size, and only then is this meaningful.

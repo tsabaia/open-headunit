@@ -8,10 +8,17 @@
 
     <queries>
         <package android:name="com.xygala.bluetooth" />
+        <package android:name="com.hzbhd.service.bluetooth" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.syu.ms" />
         <!-- Rootless HCT bridge discovery when SELinux hides /dev/goc_serial. -->
         <package android:name="android.microntek.mtcser" />
+        <!-- Vendor key services whose presence turns a car key route on. -->
+        <package android:name="com.roadrover.carinfo" />
+        <package android:name="com.dftc.carinput" />
+        <package android:name="com.olaelectric.hmiclient" />
+        <!-- Tengshi stock UI: asked to hand the speakers back after its car screen. -->
+        <package android:name="com.ts.MainUI" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -54,7 +61,7 @@
         android:required="false" />
 
     <permission
-        android:name="com.andrerinas.openheadunit.permission.NAVIGATION_UPDATE"
+        android:name="com.andrerinas.headunitrevived.permission.NAVIGATION_UPDATE"
         android:protectionLevel="signature" />
 
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -67,6 +74,9 @@
         tools:targetApi="s" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Lights the screen while a Native AA phone joins (JoinScreenWake): newer Android only lets
+         ACQUIRE_CAUSES_WAKEUP turn it on for an app that holds this. -->
+    <uses-permission android:name="android.permission.TURN_SCREEN_ON" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -108,6 +118,7 @@
 
     <application
         android:name=".App"
+        android:allowBackup="@bool/allow_backup"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/title"
@@ -116,7 +127,24 @@
         tools:ignore="GoogleAppIndexingWarning">
 
         <activity
+            android:name=".connection.carplaybox.CarPlayBoxActivity"
+            android:configChanges="uiMode|orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTask"
+            android:theme="@style/AppTheme" />
+
+        <activity
+            android:name=".connection.carplaynative.CarPlayNativeActivity"
+            android:configChanges="uiMode|orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTask"
+            android:theme="@style/AppTheme" />
+
+        <activity
             android:name=".aap.AapProjectionActivity"
+            android:allowEmbedded="true"
             android:configChanges="uiMode|orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="true"
             android:hardwareAccelerated="true"
@@ -278,6 +306,18 @@
             android:name=".main.FloatingButtonService"
             android:exported="false" />
 
+        <!-- Ends the permission record's entry when Android answers, even while AapService is
+             down. Only our own PendingIntents reach it, so it is not exported. -->
+        <receiver
+            android:name=".connection.usb.UsbPermissionResultReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.andrerinas.openheadunit.ACTION_USB_DEVICE_PERMISSION" />
+                <data android:scheme="ohu-usb-ask" />
+                <data android:scheme="ohu-usb-recovery" />
+            </intent-filter>
+        </receiver>
+
         <!-- AndroidX MediaButtonReceiver: Routes MEDIA_BUTTON intents to AapService
              on Android 8+ where implicit broadcasts to manifest-registered receivers
              are restricted. This is the standard Android mechanism used by HUR. -->
@@ -329,6 +369,22 @@
                 <action android:name="com.andrerinas.openheadunit.ACTION_STOP_LOG_CAPTURE" />
                 <action android:name="com.andrerinas.openheadunit.ACTION_EXPORT_LOG" />
                 <action android:name="com.andrerinas.openheadunit.ACTION_LOG_MARKER" />
+                <action android:name="com.andrerinas.openheadunit.ACTION_SCREEN_OFF" />
+                <action android:name="com.andrerinas.openheadunit.ACTION_SCREEN_ON" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".app.ScreenOffAdminReceiver"
+            android:exported="true"
+            android:label="@string/screen_off_admin_label"
+            android:description="@string/screen_off_admin_description"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/screen_off_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
             </intent-filter>
         </receiver>
 

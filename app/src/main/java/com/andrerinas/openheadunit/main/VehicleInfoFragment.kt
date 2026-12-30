@@ -16,6 +16,8 @@ import com.andrerinas.openheadunit.R
 import com.andrerinas.openheadunit.aap.VehicleTypePolicy
 import com.andrerinas.openheadunit.main.settings.SettingItem
 import com.andrerinas.openheadunit.main.settings.SettingsAdapter
+import com.andrerinas.openheadunit.utils.AppLog
+import com.andrerinas.openheadunit.utils.CarLink
 import com.andrerinas.openheadunit.utils.Settings
 import com.andrerinas.openheadunit.utils.ToastUtils
 import com.google.android.material.appbar.MaterialToolbar
@@ -38,6 +40,7 @@ class VehicleInfoFragment : Fragment() {
     private var pendingRightHandDrive: Boolean? = null
     private var pendingHeadUnitMake: String? = null
     private var pendingHeadUnitModel: String? = null
+    private val pendingCarBtMacs = mutableSetOf<String>()
 
     private var hasChanges = false
     private val SAVE_ITEM_ID = 1001
@@ -57,6 +60,8 @@ class VehicleInfoFragment : Fragment() {
         pendingVehicleYear = settings.vehicleYear
         pendingVehicleId = settings.vehicleId
         pendingVehicleType = settings.vehicleType
+        pendingCarBtMacs.clear()
+        pendingCarBtMacs.addAll(settings.carBluetoothDeviceMacs)
         pendingRightHandDrive = settings.rightHandDrive
         pendingHeadUnitMake = settings.headUnitMake
         pendingHeadUnitModel = settings.headUnitModel
@@ -132,14 +137,41 @@ class VehicleInfoFragment : Fragment() {
         pendingVehicleYear?.let { if (it != settings.vehicleYear) settings.vehicleYear = it }
         pendingVehicleId?.let { if (it != settings.vehicleId) settings.vehicleId = it }
         pendingVehicleType?.let { if (it != settings.vehicleType) settings.vehicleType = it }
+        if (pendingCarBtMacs != settings.carBluetoothDeviceMacs) settings.carBluetoothDeviceMacs = pendingCarBtMacs.toSet()
         pendingRightHandDrive?.let { if (it != settings.rightHandDrive) settings.rightHandDrive = it }
         pendingHeadUnitMake?.let { if (it != settings.headUnitMake) settings.headUnitMake = it }
         pendingHeadUnitModel?.let { if (it != settings.headUnitModel) settings.headUnitModel = it }
+
+        // The phone reads the vehicle type once per session, so one that is up starts again to learn it.
+        val app = App.provide(requireContext())
+        if (app.commManager.isConnected && CarLink.sessionNeedsRestart(requireContext(), settings)) {
+            AppLog.i("VehicleInfoFragment: the vehicle type changed during a session; starting it again")
+            app.commManager.restartForVehicleType()
+        }
 
         hasChanges = false
         updateSaveButtonState()
 
         ToastUtils.showToast(context, getString(R.string.settings_saved), Toast.LENGTH_SHORT, force = true)
+    }
+
+    /** The paired devices, without the phone that starts the session: that one is always there. */
+    private fun showCarBluetoothPicker() {
+        val context = requireContext()
+        val allowed = android.os.Build.VERSION.SDK_INT < 31 || ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val phones = settings.autoStartBluetoothDeviceMacs
+        val shown = allowed && BluetoothDevicePicker.show(
+            context, R.string.vehicle_car_bt_pick, pendingCarBtMacs, { it.address !in phones }
+        ) { chosen ->
+            pendingCarBtMacs.clear()
+            pendingCarBtMacs.addAll(chosen)
+            checkChanges()
+            updateSettingsList()
+        }
+        if (!shown) {
+            ToastUtils.showToast(context, getString(R.string.vehicle_car_bt_unavailable), Toast.LENGTH_LONG, force = true)
+        }
     }
 
     private fun checkChanges() {
@@ -149,6 +181,7 @@ class VehicleInfoFragment : Fragment() {
                 pendingVehicleYear != settings.vehicleYear ||
                 pendingVehicleId != settings.vehicleId ||
                 pendingVehicleType != settings.vehicleType ||
+                pendingCarBtMacs != settings.carBluetoothDeviceMacs ||
                 pendingRightHandDrive != settings.rightHandDrive ||
                 pendingHeadUnitMake != settings.headUnitMake ||
                 pendingHeadUnitModel != settings.headUnitModel
@@ -170,6 +203,7 @@ class VehicleInfoFragment : Fragment() {
         items.add(SettingItem.SettingEntry(
             stableId = "vehicleDisplayName",
             nameResId = R.string.vehicle_display_name_label,
+            helpResId = R.string.vehicle_display_name_help,
             value = pendingVehicleDisplayName ?: "",
             onClick = {
                 showTextInputDialog(R.string.vehicle_display_name_label, pendingVehicleDisplayName ?: "") { value ->
@@ -183,6 +217,7 @@ class VehicleInfoFragment : Fragment() {
         items.add(SettingItem.SettingEntry(
             stableId = "vehicleMake",
             nameResId = R.string.vehicle_make_label,
+            helpResId = R.string.vehicle_make_help,
             value = pendingVehicleMake ?: "",
             onClick = {
                 showTextInputDialogWithMessage(
@@ -200,6 +235,7 @@ class VehicleInfoFragment : Fragment() {
         items.add(SettingItem.SettingEntry(
             stableId = "vehicleModel",
             nameResId = R.string.vehicle_model_label,
+            helpResId = R.string.vehicle_model_help,
             value = pendingVehicleModel ?: "",
             onClick = {
                 showTextInputDialog(R.string.vehicle_model_label, pendingVehicleModel ?: "") { value ->
@@ -213,6 +249,7 @@ class VehicleInfoFragment : Fragment() {
         items.add(SettingItem.SettingEntry(
             stableId = "vehicleYear",
             nameResId = R.string.vehicle_year_label,
+            helpResId = R.string.vehicle_model_help,
             value = pendingVehicleYear ?: "",
             onClick = {
                 showYearInputDialog(pendingVehicleYear ?: "") { value ->
@@ -226,6 +263,7 @@ class VehicleInfoFragment : Fragment() {
         items.add(SettingItem.SettingEntry(
             stableId = "vehicleId",
             nameResId = R.string.vehicle_id_label,
+            helpResId = R.string.vehicle_id_help,
             value = pendingVehicleId ?: "",
             onClick = {
                 showTextInputDialogWithMessage(
@@ -249,6 +287,7 @@ class VehicleInfoFragment : Fragment() {
         items.add(SettingItem.SegmentedButtonSettingEntry(
             stableId = "vehicleType",
             nameResId = R.string.vehicle_type_label,
+            helpResId = R.string.vehicle_type_help,
             options = vehicleTypeOptions,
             selectedIndex = VehicleTypePolicy.indexOf(pendingVehicleType ?: VehicleTypePolicy.CAR),
             onOptionSelected = { index ->
@@ -268,10 +307,24 @@ class VehicleInfoFragment : Fragment() {
             ))
         }
 
+        // One unit, two vehicles: the car's own Bluetooth overrides the pick above while it is there.
+        items.add(SettingItem.SettingEntry(
+            stableId = "vehicleCarBluetooth",
+            nameResId = R.string.vehicle_car_bt_label,
+            value = BluetoothDevicePicker.summaryFor(requireContext(), pendingCarBtMacs)
+                ?: getString(R.string.bt_device_not_set),
+            onClick = { showCarBluetoothPicker() }
+        ))
+        items.add(SettingItem.InfoBanner(
+            stableId = "vehicleCarBluetoothNote",
+            textResId = R.string.vehicle_car_bt_note
+        ))
+
         items.add(SettingItem.ToggleSettingEntry(
             stableId = "rightHandDrive",
             nameResId = R.string.right_hand_drive,
             descriptionResId = R.string.right_hand_drive_description,
+            helpResId = R.string.right_hand_drive_help,
             isChecked = pendingRightHandDrive!!,
             onCheckedChanged = { isChecked ->
                 pendingRightHandDrive = isChecked
@@ -284,6 +337,7 @@ class VehicleInfoFragment : Fragment() {
         items.add(SettingItem.SettingEntry(
             stableId = "headUnitMake",
             nameResId = R.string.head_unit_make_label,
+            helpResId = R.string.head_unit_make_help,
             value = pendingHeadUnitMake ?: "",
             onClick = {
                 showTextInputDialogWithMessage(
@@ -301,6 +355,7 @@ class VehicleInfoFragment : Fragment() {
         items.add(SettingItem.SettingEntry(
             stableId = "headUnitModel",
             nameResId = R.string.head_unit_model_label,
+            helpResId = R.string.head_unit_model_help,
             value = pendingHeadUnitModel ?: "",
             onClick = {
                 showTextInputDialog(R.string.head_unit_model_label, pendingHeadUnitModel ?: "") { value ->

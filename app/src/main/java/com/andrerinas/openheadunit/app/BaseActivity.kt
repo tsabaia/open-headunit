@@ -9,17 +9,18 @@ import android.graphics.PorterDuffColorFilter
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
-import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.andrerinas.openheadunit.R
+import com.andrerinas.openheadunit.utils.ActivityState
 import com.andrerinas.openheadunit.utils.AppLog
 import com.andrerinas.openheadunit.utils.AppThemeManager
 import com.andrerinas.openheadunit.utils.LocaleHelper
 import com.andrerinas.openheadunit.utils.Settings
+import com.andrerinas.openheadunit.utils.SystemUI
 import com.bumptech.glide.Glide
 import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.transition.Transition
@@ -39,6 +40,7 @@ open class BaseActivity : AppCompatActivity() {
     private var currentUseExtremeDarkMode: Boolean = false
     private var currentHudMirroring: Boolean = false
     private var currentHomeBackgroundImagePath: String? = null
+    private var backgroundTarget: CustomTarget<Bitmap>? = null
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(LocaleHelper.wrapContext(newBase))
@@ -113,8 +115,16 @@ open class BaseActivity : AppCompatActivity() {
         findViewById<View>(android.R.id.content)?.scaleX = if (settings.hudMirroring) -1.0f else 1.0f
     }
 
+    override fun onDestroy() {
+        backgroundTarget?.let { Glide.with(applicationContext).clear(it) }
+        backgroundTarget = null
+        super.onDestroy()
+    }
+
     fun applyWindowBackground() {
         val settings = Settings(this)
+        // The own color paints the system bars only, never the window background.
+        applyBarColorsFor(settings.systemBarColorFor(SystemUI.isNightUi(this)))
         currentHomeBackgroundImagePath = settings.homeBackgroundImagePath
         val path = settings.homeBackgroundImagePath
         val file = if (path.isNotEmpty()) File(path) else null
@@ -128,15 +138,14 @@ open class BaseActivity : AppCompatActivity() {
             }
 
             try {
-                Glide.with(this)
+                backgroundTarget = ActivityState.glide(this)
                     .asBitmap()
                     .load(file)
                     .signature(ObjectKey(file.lastModified()))
                     .centerCrop()
                     .into(object : CustomTarget<Bitmap>() {
                         override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
-                            val isDestroyedCompat = Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed
-                            if (!isFinishing && !isDestroyedCompat) {
+                            if (!ActivityState.isGone(this@BaseActivity)) {
                                 val drawable = BitmapDrawable(resources, resource)
                                 if (isNightActive && settings.homeBackgroundNightMode == Settings.BackgroundNightMode.DIM) {
                                     drawable.colorFilter = PorterDuffColorFilter(Color.argb(135, 0, 0, 0), PorterDuff.Mode.SRC_ATOP)
@@ -154,6 +163,18 @@ open class BaseActivity : AppCompatActivity() {
         } else {
             resetWindowBackgroundToTheme()
         }
+    }
+
+    /**
+     * Shows [color] on the system bars without saving it, so the
+     * color picker can preview live. 0 returns to the saved look.
+     */
+    fun previewSystemBarColor(color: Int) {
+        applyBarColorsFor(if (color != 0) color else Settings(this).systemBarColorFor(SystemUI.isNightUi(this)))
+    }
+
+    private fun applyBarColorsFor(color: Int) {
+        SystemUI.applyBarColors(window, color, Settings(this).fullscreenMode)
     }
 
     protected fun resetWindowBackgroundToTheme() {

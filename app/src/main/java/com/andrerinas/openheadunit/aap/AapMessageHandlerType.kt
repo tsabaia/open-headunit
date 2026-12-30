@@ -20,21 +20,41 @@ internal class AapMessageHandlerType(
         onAaPlaybackStatus: ((MediaPlayback.MediaPlaybackStatus, AaPresentationSession) -> Unit)? = null,
         private val onAaPresentationClosed: ((AaPresentationSession) -> Unit)? = null,
         private val presentationSession: AaPresentationSession = AaPresentationSession(),
-        private val presentation: PresentationQueue = mainPresentationQueue()) : AapMessageHandler {
+        private val presentation: PresentationQueue = mainPresentationQueue(),
+        private val nightOverlayState: NightOverlayState? = null) : AapMessageHandler {
+
+    init {
+        nightOverlayState?.begin(presentationSession)
+    }
 
     private val aapControl: AapControl = AapControlGateway(transport, recorder, aapAudio, settings, context)
     private val mediaPlayback = AapMediaPlayback(
-        { meta -> if (presentationSession.isActive) onAaMediaMetadata?.invoke(meta, presentationSession) },
-        { status -> if (presentationSession.isActive) onAaPlaybackStatus?.invoke(status, presentationSession) },
+        { meta ->
+            if (presentationSession.isActive) {
+                nightOverlayState?.metadata(presentationSession, meta)
+                onAaMediaMetadata?.invoke(meta, presentationSession)
+            }
+        },
+        { status ->
+            if (presentationSession.isActive) {
+                nightOverlayState?.playback(presentationSession, status)
+                onAaPlaybackStatus?.invoke(status, presentationSession)
+            }
+        },
         presentation,
     )
-    private val aapNavigation = AapNavigation(context, settings, presentation)
+    private val aapNavigation = AapNavigation(context, settings, presentation) { navigation ->
+        nightOverlayState?.navigation(presentationSession, navigation)
+    }
 
     override fun close() {
         presentationSession.retire()
         presentation.close {
             try { aapNavigation.close() }
-            finally { onAaPresentationClosed?.invoke(presentationSession) }
+            finally {
+                nightOverlayState?.close(presentationSession)
+                onAaPresentationClosed?.invoke(presentationSession)
+            }
         }
     }
 
@@ -44,7 +64,7 @@ internal class AapMessageHandlerType(
         // Reassembly rejection is retired at LAST or a replacement FIRST, synchronously
         // on the reader before another session can be dispatched.
         // Return the credit without decoding or queuing the rejected payload.
-        transport.sendMediaAck(channel)
+        transport.captureMediaAck(channel)?.let { transport.sendMediaAck(channel, it) }
     }
 
     @Throws(AapMessageHandler.HandleException::class)
@@ -76,11 +96,11 @@ internal class AapMessageHandlerType(
         val msgType = message.type
         val flags = message.flags
 
-        // 1. Video goes to its own worker (ID_VID). DATA credit is returned after that worker
+        // 1. Each video channel goes to its own lane worker. DATA credit is returned after that worker
         // processes the complete message, not after MediaCodec renders it. The queue also has
         // an explicit bound for peers exceeding their window. This handoff keeps video work
         // off the shared receive thread so audio can continue to be read and acknowledged.
-        if (message.channel == Channel.ID_VID) {
+        if (Channel.isVideo(message.channel)) {
             // False means control traffic on the video channel, which falls through to step 5 as
             // it always has. The video thread still sees it either way.
             if (transport.dispatchVideo(message)) {
@@ -90,7 +110,7 @@ internal class AapMessageHandlerType(
 
         // 2. Try processing as Audio stream (Speech, System, Media)
         if (message.isAudio && AudioMediaPayload.isMedia(msgType)) {
-            val sessionId = transport.getSessionId(message.channel)
+            val ackSession = if (AudioMediaPayload.requiresAck(msgType)) transport.captureMediaAck(message.channel) else null
             try {
                 aapAudio.process(message)
             } finally {
@@ -101,8 +121,8 @@ internal class AapMessageHandlerType(
                 // recovery does not make a missing ACK harmless: it can delay later audio.
                 // Reassembly drops never reach this dispatch; they use onDroppedMediaData.
                 // ACK retires receipt, not speaker playback. Keep the receiving session id.
-                if (AudioMediaPayload.requiresAck(msgType)) {
-                    transport.sendMediaAck(message.channel, sessionId)
+                if (ackSession != null) {
+                    transport.sendMediaAck(message.channel, ackSession)
                 }
             }
             return

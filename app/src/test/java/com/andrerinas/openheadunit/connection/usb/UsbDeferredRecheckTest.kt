@@ -50,6 +50,7 @@ class UsbDeferredRecheckTest {
             `when`(service.getSharedPreferences(anyString(), anyInt())).thenReturn(mock(android.content.SharedPreferences::class.java))
             `when`(usb.deviceList).thenReturn(hashMapOf())
             `when`(settings.allowedDevices).thenReturn(emptySet())
+            `when`(settings.showsUsb()).thenReturn(true)
             App::class.java.getDeclaredField("component\$delegate").apply { isAccessible = true }.set(app, lazyOf(component))
             `when`(component.commManager).thenReturn(comm)
             `when`(component.settings).thenReturn(settings)
@@ -177,6 +178,77 @@ class UsbDeferredRecheckTest {
                 }
             }
         }
+    }
+
+    @Test fun aNamedUsbRequestWithAnEmptyBusLeavesNoUserAskStamp() = fixture { f ->
+        UsbUserAsk.resetForTest()
+        `when`(f.settings.showsUsb()).thenReturn(false)
+        f.launcher.checkOnRequest(userRequested = true, usbNamed = true)
+        f.queue.drain()
+        assertNull(UsbUserAsk.ageMs())
+    }
+
+    private fun accessoryMock(): android.hardware.usb.UsbDevice {
+        val d = mock(android.hardware.usb.UsbDevice::class.java)
+        `when`(d.deviceName).thenReturn("/dev/bus/usb/001/003")
+        `when`(d.vendorId).thenReturn(0x18d1)
+        `when`(d.productId).thenReturn(0x2d00)
+        return d
+    }
+
+    private fun normalMock(): android.hardware.usb.UsbDevice {
+        val d = mock(android.hardware.usb.UsbDevice::class.java)
+        val adb = mock(android.hardware.usb.UsbInterface::class.java)
+        `when`(d.deviceName).thenReturn("/dev/bus/usb/001/002")
+        `when`(d.vendorId).thenReturn(0x18d1)
+        `when`(d.productId).thenReturn(0x4ee7)
+        `when`(d.interfaceCount).thenReturn(1)
+        `when`(d.getInterface(0)).thenReturn(adb)
+        `when`(adb.interfaceClass).thenReturn(0xff)
+        `when`(adb.interfaceSubclass).thenReturn(0x42)
+        `when`(adb.interfaceProtocol).thenReturn(1)
+        return d
+    }
+
+    private fun verifyRaiseArgument(f: Fixture, selectionRefuses: Boolean) =
+        verify(f.service, times(1)).launchMainActivityIfNeeded(anyString(), anyBoolean(), eqValue(selectionRefuses))
+
+    @Test fun anAccessoryAttachUnderWifiOnlyDoesNotRaiseTheHome() = fixture { f ->
+        UsbUserAsk.resetForTest()
+        `when`(f.settings.showsUsb()).thenReturn(false)
+        UsbLauncherListener(f.launcher).onUsbAttach(accessoryMock())
+        verifyRaiseArgument(f, true)
+    }
+
+    @Test fun aNormalModeAttachUnderWifiOnlyDoesNotRaiseTheHome() = fixture { f ->
+        UsbUserAsk.resetForTest()
+        `when`(f.settings.showsUsb()).thenReturn(false)
+        UsbLauncherListener(f.launcher).onUsbAttach(normalMock())
+        verifyRaiseArgument(f, true)
+    }
+
+    @Test fun anAccessoryAttachInsideTheAskWindowRaisesAsBefore() = fixture { f ->
+        UsbUserAsk.resetForTest()
+        `when`(f.settings.showsUsb()).thenReturn(false)
+        UsbUserAsk.stamp()
+        UsbLauncherListener(f.launcher).onUsbAttach(accessoryMock())
+        verifyRaiseArgument(f, false)
+    }
+
+    @Test fun withUsbChosenTheAttachRaisesAsBefore() = fixture { f ->
+        UsbUserAsk.resetForTest()
+        `when`(f.settings.showsUsb()).thenReturn(true)
+        UsbLauncherListener(f.launcher).onUsbAttach(normalMock())
+        verifyRaiseArgument(f, false)
+    }
+
+    @Test fun aSecondAttachAfterTheAskWindowRaisesNothingAgain() = fixture { f ->
+        UsbUserAsk.resetForTest()
+        `when`(f.settings.showsUsb()).thenReturn(false)
+        UsbUserAsk.stamp()
+        f.now += UsbSelectionPolicy.USER_ASK_WINDOW_MS
+        UsbLauncherListener(f.launcher).onUsbAttach(accessoryMock())
+        verifyRaiseArgument(f, true)
     }
 
     @Test fun aNewButtonPressAfterXCanRequestOneDeferredScan() = fixture { f ->
@@ -438,6 +510,12 @@ class UsbDeferredRecheckTest {
         }
     }
 
+    /** No re-enumeration comes, so the 5 s detach wait runs on this clock, not the wall clock. */
+    private fun fastRecoveryClock(f: Fixture) {
+        val clock = java.util.concurrent.atomic.AtomicLong(0)
+        doAnswer { clock.addAndGet(1000) }.`when`(f.launcher).recoveryNowMs()
+    }
+
     private fun identifyRecovery(f: Fixture, serial: (android.hardware.usb.UsbDevice) -> String? = { "target" }) {
         doAnswer { call ->
             val d = call.getArgument<android.hardware.usb.UsbDevice>(0)
@@ -455,7 +533,7 @@ class UsbDeferredRecheckTest {
         switching(bus, issued = true, reenumerates = true).use {
             settled(f, endHandshake(f, bus))
             runBlocking { verify(f.comm).reconnectUsb(eqValue(bus.fresh), anyValue(), anyValue(), anyValue()) }
-            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean())
+            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean(), anyValue())
         }
     }
 
@@ -487,7 +565,7 @@ class UsbDeferredRecheckTest {
         switching(bus, issued = true, reenumerates = true).use {
             settled(f, endHandshake(f, bus))
             verify(f.usb).requestPermission(bus.fresh, intent)
-            verify(intent).cancel()
+            verify(intent, never()).cancel()
             runBlocking { verify(f.comm).reconnectUsb(eqValue(bus.fresh), anyValue(), anyValue(), anyValue()) }
             clearInvocations(f.comm)
             UsbLauncherListener(f.launcher).onUsbRecoveryPermission(token, true, bus.fresh)
@@ -510,7 +588,7 @@ class UsbDeferredRecheckTest {
         }.`when`(f.usb).requestPermission(eqValue(bus.fresh), eqValue(intent))
         switching(bus, issued = true, reenumerates = true).use {
             settled(f, endHandshake(f, bus))
-            verify(intent).cancel()
+            verify(intent, never()).cancel()
             runBlocking { verify(f.comm, never()).reconnectUsb(anyValue(), anyValue(), anyValue(), anyValue()) }
         }
     }
@@ -533,7 +611,7 @@ class UsbDeferredRecheckTest {
         switching(bus, issued = true, reenumerates = true).use {
             settled(f, endHandshake(f, bus))
             verify(f.usb).requestPermission(bus.fresh, intent)
-            verify(intent).cancel()
+            verify(intent, never()).cancel()
             runBlocking { verify(f.comm, never()).reconnectUsb(anyValue(), anyValue(), anyValue(), anyValue()) }
         }
     }
@@ -566,7 +644,7 @@ class UsbDeferredRecheckTest {
             settled(f, endHandshake(f, bus))
             assertEquals(2, tokens.size)
             assertNotEquals(tokens[0], tokens[1])
-            verify(intent, times(2)).cancel()
+            verify(intent, never()).cancel()
             runBlocking { verify(f.comm).reconnectUsb(eqValue(bus.fresh), anyValue(), anyValue(), anyValue()) }
         }
     }
@@ -615,10 +693,12 @@ class UsbDeferredRecheckTest {
         var token = ""
         var requests = 0
         doAnswer { token = it.getArgument(0); intent }.`when`(f.launcher).recoveryPermissionIntent(anyString())
-        doAnswer { betweenCandidates.set(true); null }.`when`(intent).cancel()
         doAnswer {
             requests++
-            if (requests == 1) f.launcher.noteRecoveryDeviceDetached(bus.fresh)
+            if (requests == 1) {
+                f.launcher.noteRecoveryDeviceDetached(bus.fresh)
+                betweenCandidates.set(true)
+            }
             else {
                 granted.set(true)
                 f.launcher.onRecoveryPermission(token, true, bus.fresh)
@@ -689,14 +769,26 @@ class UsbDeferredRecheckTest {
         }.`when`(f.usb).requestPermission(eqValue(bus.fresh), eqValue(intent))
         switching(bus, issued = true, reenumerates = true).use {
             settled(f, endHandshake(f, bus))
-            verify(intent).cancel()
+            verify(intent, never()).cancel()
             runBlocking { verify(f.comm, never()).reconnectUsb(anyValue(), anyValue(), anyValue(), anyValue()) }
-            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean())
+            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean(), anyValue())
+            // The unanswered dialog may still be up, so the path stays asked after the recovery ends.
+            assertTrue(UsbPermissionAsks.isAsked(bus.fresh.deviceName, listOf(bus.fresh.deviceName)))
         }
+    }
+
+    @Test fun aServiceTeardownKeepsAnOpenPermissionEntry() = fixture { f ->
+        val path = "/dev/bus/usb/001/009"
+        assertTrue(UsbPermissionAsks.tryMark(path, listOf(path), "a"))
+        f.launcher.isRegistered = true
+        f.launcher.unregister()
+        // The dialog outlives the service, so the recreated service must still see it as asked.
+        assertTrue(UsbPermissionAsks.isAsked(path, listOf(path)))
     }
 
     @Test fun aRecoveryStepFreesTheSlotWhenItEnds() = fixture { f ->
         val bus = RecoveryBus(f)
+        fastRecoveryClock(f)
         stubRetry(f, bus)
         switching(bus, issued = false).use {
             settled(f, endHandshake(f, bus))
@@ -707,6 +799,7 @@ class UsbDeferredRecheckTest {
 
     @Test fun aScanQueuedDuringARecoveryStepReplaysOnce() = fixture { f ->
         val bus = RecoveryBus(f)
+        fastRecoveryClock(f)
         val inRetry = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
         stubRetry(f, bus) {
@@ -726,6 +819,7 @@ class UsbDeferredRecheckTest {
 
     @Test fun detachAfterRetryDispatchInvalidatesAdmissionAndPreservesAttachReplay() = fixture { f ->
         val bus = RecoveryBus(f)
+        fastRecoveryClock(f)
         stubRetry(f, bus)
         val inRetry = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
@@ -755,6 +849,7 @@ class UsbDeferredRecheckTest {
 
     @Test fun aRecoveryRetryTakesNoSecondAttempt() = fixture { f ->
         val bus = RecoveryBus(f)
+        fastRecoveryClock(f)
         stubRetry(f, bus)
         switching(bus, issued = false).use {
             settled(f, endHandshake(f, bus))
@@ -788,7 +883,7 @@ class UsbDeferredRecheckTest {
             bus.reenumerate()
             settled(f, finished)
             runBlocking { verify(f.comm, never()).reconnectUsb(eqValue(bus.stale), anyValue(), anyValue(), anyValue()) }
-            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean())
+            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean(), anyValue())
         }
     }
 
@@ -803,12 +898,13 @@ class UsbDeferredRecheckTest {
         }).use {
             settled(f, endHandshake(f, bus))
             runBlocking { verify(f.comm, never()).reconnectUsb(anyValue(), anyValue(), anyValue(), anyValue()) }
-            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean())
+            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean(), anyValue())
         }
     }
 
     @Test fun anotherAccessoriesDetachDoesNotInvalidateTheRecoveryTarget() = fixture { f ->
         val bus = RecoveryBus(f)
+        fastRecoveryClock(f)
         stubRetry(f, bus)
         switching(bus, issued = false, duringRequest = {
             UsbLauncherListener(f.launcher).onUsbDetach(bus.fresh)
@@ -829,12 +925,13 @@ class UsbDeferredRecheckTest {
             bus.reenumerate()
             settled(f, finished)
             runBlocking { verify(f.comm, never()).reconnectUsb(eqValue(bus.stale), anyValue(), anyValue(), anyValue()) }
-            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean())
+            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean(), anyValue())
         }
     }
 
     @Test fun unchangedRecoveryOpensTheCurrentDeviceObjectRatherThanTheCapturedOne() = fixture { f ->
         val bus = RecoveryBus(f)
+        fastRecoveryClock(f)
         val name = bus.stale.deviceName
         `when`(bus.fresh.deviceName).thenReturn(name)
         runBlocking { doAnswer { Unit }.`when`(f.comm).reconnectUsb(eqValue(bus.fresh), anyValue(), anyValue(), anyValue()) }
@@ -853,6 +950,7 @@ class UsbDeferredRecheckTest {
 
     @Test fun disappearanceAtFinalLookupDoesNotScanForAnotherAccessory() = fixture { f ->
         val bus = RecoveryBus(f)
+        fastRecoveryClock(f)
         stubRetry(f, bus)
         AppLog.LOGGER = object : AppLog.Logger {
             override fun println(priority: Int, tag: String, msg: String) {
@@ -862,7 +960,7 @@ class UsbDeferredRecheckTest {
         switching(bus, issued = false).use {
             settled(f, endHandshake(f, bus))
             runBlocking { verify(f.comm, never()).reconnectUsb(anyValue(), anyValue(), anyValue(), anyValue()) }
-            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean())
+            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean(), anyValue())
         }
     }
 
@@ -880,7 +978,7 @@ class UsbDeferredRecheckTest {
             val observation = UsbLauncherManager::class.java.getDeclaredField("recoveryObservation")
                 .apply { isAccessible = true }.get(f.launcher) as java.util.concurrent.atomic.AtomicReference<*>
             assertNull("Cancellation must close the recovery observation window", observation.get())
-            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean())
+            verify(f.launcher, never()).checkAlreadyConnected(anyBoolean(), anyBoolean(), any(), anyBoolean(), anyValue())
         }
     }
 
@@ -949,18 +1047,22 @@ class UsbDeferredRecheckTest {
         mockStatic(AppCompatDelegate::class.java).use {
             val oldLogger = AppLog.LOGGER
             val oldClock = ConnectionArbiter.clock
+            val oldAskClock = UsbUserAsk.clock
             AppLog.LOGGER = object : AppLog.Logger {
                 override fun println(priority: Int, tag: String, msg: String) = Unit
             }
             ConnectionArbiter.reset()
             ConnectionArbiter.clock = { 1000L }
+            UsbPermissionAsks.resetForTest()
             val f = Fixture()
+            UsbUserAsk.clock = { f.now }
             clock.`when`<Long> { SystemClock.elapsedRealtime() }.thenAnswer { f.now }
             try { block(f) } finally {
                 f.scope.cancel()
                 f.queue.drain()
                 ConnectionArbiter.reset()
                 ConnectionArbiter.clock = oldClock
+                UsbUserAsk.clock = oldAskClock
                 AppLog.LOGGER = oldLogger
             }
         }

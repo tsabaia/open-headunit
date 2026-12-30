@@ -10,6 +10,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.Parcel
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.widget.Toast
@@ -133,12 +134,9 @@ class CarFYTReceiver : CarKeyReceiver {
             modules[moduleCode] = module
             val callback = AAPCallback(moduleCode)
 
+            // Flag 1 also pushes the current value at once, which replays the last key as a new press.
             for (code in codes) {
-                module.register(
-                    callback,
-                    code,
-                    1, /* 1 = register, 0 = unregister */
-                )
+                module.register(callback, code, 0)
             }
 
             return true
@@ -170,11 +168,21 @@ class CarFYTReceiver : CarKeyReceiver {
 
                             // assistant
                             if (key == 576) {
-                                receiver.toggleVoiceAssistant(context)
+                                val carKeys = App.provide(context).carKeysManager
+                                when (FytKeyTranslationPolicy.voiceAction(carKeys.isCarPlaySession, carKeys.isLearning)) {
+                                    FytKeyTranslationPolicy.VoiceAction.SEARCH_CLICK -> receiver.handleClick(
+                                        context, KeyEvent.KEYCODE_SEARCH, downTime = SystemClock.uptimeMillis(),
+                                    )
+                                    FytKeyTranslationPolicy.VoiceAction.TOGGLE_ASSISTANT -> receiver.toggleVoiceAssistant(context)
+                                }
                                 return
                             }
 
-                            receiver.handleClick(context, key)
+                            val settings = App.provide(context).settings
+                            receiver.handleClick(
+                                context, key,
+                                FytKeyTranslationPolicy.sendCode(key, settings.keyBindings),
+                            )
                         }
                     }
                 }

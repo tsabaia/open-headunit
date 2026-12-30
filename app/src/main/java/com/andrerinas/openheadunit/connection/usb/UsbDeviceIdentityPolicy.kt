@@ -1,5 +1,7 @@
 package com.andrerinas.openheadunit.connection.usb
 
+import com.andrerinas.openheadunit.secondscreen.UsbDisplayAdapterPolicy
+
 /**
  * Decides whether a USB device is something we can project Android Auto to, and says why.
  *
@@ -17,6 +19,8 @@ object UsbDeviceIdentityPolicy {
         val name: String? = null,
         val hasBulkIn: Boolean = false,
         val hasBulkOut: Boolean = false,
+        /** Endpoints beyond one bulk IN and one bulk OUT, such as the interrupt IN that MTP carries. */
+        val extraEndpoints: Int = 0,
     )
 
     /**
@@ -32,6 +36,10 @@ object UsbDeviceIdentityPolicy {
         val productId: Int,
         val deviceClass: Int,
         val interfaces: List<Interface>,
+        val deviceSubclass: Int = 0,
+        val deviceProtocol: Int = 0,
+        val manufacturerName: String? = null,
+        val productName: String? = null,
     )
 
     data class Verdict(val accepted: Boolean, val reason: String) {
@@ -40,7 +48,14 @@ object UsbDeviceIdentityPolicy {
     }
 
     private const val APPLE_VID = 0x05AC
+    private const val CARLINKIT_VID = 0x1314
+    private const val CARLINKIT_OWN_PROTOCOL_PID = 0x1520
+    private const val CARLINKIT_BOX_ALT_PID = 0x1521
     private const val GOOGLE_VID = 0x18D1
+
+    internal fun isMagicAutoBoxNames(manufacturerName: String?, productName: String?): Boolean =
+        manufacturerName?.trim().equals("Magic Communication Tec.", ignoreCase = true) &&
+            productName?.trim().equals("Auto Box", ignoreCase = true)
 
     /**
      * The four accessory PIDs that carry an accessory interface, matching AOSP's own
@@ -92,10 +107,20 @@ object UsbDeviceIdentityPolicy {
             return Verdict(true, "already in accessory mode")
         }
 
+        // A second-screen adapter is ours to drive, never a phone to switch into accessory mode.
+        val ids = device.interfaces.map { UsbDisplayAdapterPolicy.InterfaceId(it.ifaceClass, it.subclass, it.protocol, it.name) }
+        UsbDisplayAdapterPolicy.kindOf(device.vendorId, device.productId, ids)?.let {
+            return Verdict(false, "$it second-screen adapter, not a phone")
+        }
+
         // Rarely fires, because a composite device reports class 0 and defers to its interfaces.
         // It is still the cheapest way to drop a device that has declared what it is.
         if (device.deviceClass in EXCLUDED_DEVICE_CLASSES) {
             return Verdict(false, "device class ${hex(device.deviceClass)} is not a phone")
+        }
+
+        if (isCarlinkitOwnProtocol(device)) {
+            return Verdict(false, "Carlinkit box on its own protocol (bare bulk pair), not a phone")
         }
 
         // The unambiguous triples first, so a tethering or debugging phone is decided before the
@@ -127,6 +152,22 @@ object UsbDeviceIdentityPolicy {
     fun isInAccessoryMode(vendorId: Int, productId: Int): Boolean =
         vendorId == GOOGLE_VID && productId in ACCESSORY_PIDS
 
+    /**
+     * A Carlinkit box on 1314:1520 with one bare vendor bulk pair talks only to AutoKit and stalls AOA.
+     * On 1314:1521, the same bare shape can pose as a phone unless its USB descriptors explicitly
+     * identify it as a "Magic Communication Tec." / "Auto Box" CarPlay box (e.g. CPC200-CCPA, #1442).
+     */
+    private fun isCarlinkitOwnProtocol(device: Device): Boolean {
+        if (device.vendorId != CARLINKIT_VID) return false
+        val pidMatches = device.productId == CARLINKIT_OWN_PROTOCOL_PID ||
+            (device.productId == CARLINKIT_BOX_ALT_PID &&
+                isMagicAutoBoxNames(device.manufacturerName, device.productName))
+        if (!pidMatches) return false
+        val only = device.interfaces.singleOrNull() ?: return false
+        return device.deviceClass == 0x00 && isVendorClass(only) &&
+            only.hasBulkIn && only.hasBulkOut && only.extraEndpoints == 0
+    }
+
     private fun unambiguousMatch(iface: Interface): String? = when {
         // ADB.
         iface.ifaceClass == 0xFF && iface.subclass == 0x42 && iface.protocol == 0x01 -> "ADB"
@@ -135,8 +176,8 @@ object UsbDeviceIdentityPolicy {
         iface.ifaceClass == 0xE0 && iface.subclass == 0x01 && iface.protocol == 0x03 -> "RNDIS"
         // PTP, the still-image class.
         iface.ifaceClass == 0x06 && iface.subclass == 0x01 && iface.protocol == 0x01 -> "PTP"
-        // Interface Association Descriptor.
-        iface.ifaceClass == 0xEF && iface.subclass == 0x04 && iface.protocol == 0x01 -> "IAD"
+        // RNDIS over Ethernet, the misc-class tethering triple. EF/02/01 is the IAD composite.
+        iface.ifaceClass == 0xEF && iface.subclass == 0x04 && iface.protocol == 0x01 -> "RNDIS over Ethernet"
         // Mass storage carrying MTP over CBI. Modern phones do not use this; kept because older
         // ones did. The name is what the rule has always claimed, so it stays.
         iface.ifaceClass == 0x08 && iface.subclass == 0x06 && iface.protocol == 0x01 -> "MTP"

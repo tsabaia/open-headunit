@@ -10,6 +10,7 @@ import com.andrerinas.openheadunit.decoder.video.VideoDecoder
 import com.andrerinas.openheadunit.connection.carkey.CarKeysManager
 import com.andrerinas.openheadunit.utils.SUExecutor
 import com.andrerinas.openheadunit.utils.Settings
+import com.andrerinas.openheadunit.aap.NightOverlayState
 
 class AppComponent(private val app: App) {
 
@@ -20,6 +21,22 @@ class AppComponent(private val app: App) {
         DeviceMemoryProfile.readWithOverride(app, settings.debugForceMemoryProfile)
     }
     val audioDecoder = AudioDecoder()
+    val nightOverlayState = NightOverlayState()
+
+    /**
+     * The auxiliary display's decoder, built once a session advertises a second video sink. Its own
+     * instance, because MediaCodec renders to one surface and the two streams differ.
+     */
+    @Volatile
+    var auxVideoDecoder: VideoDecoder? = null
+        private set
+
+    /** Builds the auxiliary decoder on first use and hands back the same one after. */
+    @Synchronized
+    fun requireAuxVideoDecoder(): VideoDecoder =
+        auxVideoDecoder ?: VideoDecoder(settings) {
+            DeviceMemoryProfile.readWithOverride(app, settings.debugForceMemoryProfile)
+        }.also { auxVideoDecoder = it }
 
     val notificationManager: NotificationManager
         get() = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -31,4 +48,8 @@ class AppComponent(private val app: App) {
     val suExecutor = SUExecutor()
 
     val carKeysManager = CarKeysManager()
+
+    init {
+        commManager.keyLearning = { carKeysManager.isLearning }
+    }
 }

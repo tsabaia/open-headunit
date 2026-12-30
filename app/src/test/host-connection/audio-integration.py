@@ -30,6 +30,11 @@ kotlin = re.search(r"kotlin-gradle-plugin:([0-9.]+)", (repo / "build.gradle.kts"
 stdlib = jar("org.jetbrains.kotlin", "kotlin-stdlib", kotlin)
 annotations = jar("org.jetbrains", "annotations", "13.0")
 coroutines = jar("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.8.0")
+protobuf_version = re.search(r"protobuf-java:([0-9.]+)", (repo / "app/build.gradle.kts").read_text()).group(1)
+protobuf = jar("com.google.protobuf", "protobuf-java", protobuf_version)
+protocol_classes = repo / "app/build/intermediates/javac/githubDebug/compileGithubDebugJavaWithJavac/classes"
+if not (protocol_classes / "com/andrerinas/openheadunit/aap/protocol/proto/Media.class").is_file():
+    raise SystemExit("Missing compiled protocol classes; run :app:testGithubDebugUnitTest first")
 compiler = [jar("org.jetbrains.kotlin", "kotlin-compiler-embeddable", kotlin), stdlib,
             jar("org.jetbrains.kotlin", "kotlin-reflect", "1.6.10"),
             jar("org.jetbrains.kotlin", "kotlin-script-runtime", kotlin), coroutines, annotations]
@@ -73,6 +78,7 @@ for marker, declaration, source in [
     ("ADVANCE", "private inline fun withLiveTransport(", comm),
     ("DISCONNECT", "fun disconnect(", comm),
     ("CANCEL_SETTINGS", "fun cancelPendingSettingsRestart()", comm),
+    ("END_CAUSE", "enum class EndCause", comm),
     ("DISCONNECTED_STATE", "class Disconnected(", comm),
     ("REACHED_SSL", "private fun reachedSsl()", comm),
     ("QUIT", "private fun transportedQuited(", comm),
@@ -90,6 +96,11 @@ recovery = output / "SettingsRestartRecovery.kt"
 recovery.write_text((repo / "app/src/main/java/com/andrerinas/openheadunit/connection/SettingsRestartRecovery.kt").read_text()
                    .replace("package com.andrerinas.openheadunit.connection", "package com.andrerinas.openheadunit.decoder.audio"))
 sources.append(recovery)
+end_cause_policy = output / "EndCausePolicy.kt"
+end_cause_policy.write_text((repo / "app/src/main/java/com/andrerinas/openheadunit/connection/EndCausePolicy.kt").read_text()
+                            .replace("package com.andrerinas.openheadunit.connection", "package com.andrerinas.openheadunit.decoder.audio")
+                            .replace("import com.andrerinas.openheadunit.connection.CommManager.EndCause\n", ""))
+sources.append(end_cause_policy)
 raise_policy = output / "ProjectionRaiseDeadlinePolicy.kt"
 raise_policy.write_text((repo / "app/src/main/java/com/andrerinas/openheadunit/aap/ProjectionRaiseDeadlinePolicy.kt").read_text()
                         .replace("package com.andrerinas.openheadunit.aap", "package com.andrerinas.openheadunit.decoder.audio"))
@@ -97,7 +108,7 @@ sources.append(raise_policy)
 entrypoint = output / "IntegrationMain.kt"
 entrypoint.write_text("package com.andrerinas.openheadunit.decoder.audio\nfun main() { audioLifecycleBoundaryRegression() }\n")
 sources.append(entrypoint)
-classpath = os.pathsep.join(map(str, [stdlib, annotations, coroutines]))
+classpath = os.pathsep.join(map(str, [stdlib, annotations, coroutines, protobuf, protocol_classes]))
 
 subprocess.run(["java", "-cp", os.pathsep.join(map(str, compiler)),
                 "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect", "-nowarn",

@@ -3,13 +3,25 @@ package com.andrerinas.openheadunit.connection.carkey
 import android.content.Context
 import com.andrerinas.openheadunit.utils.AppLog
 
-class CarKeysManager {
+open class CarKeysManager {
 
     private val all: Array<CarKeyReceiver> = CarKeyReceiver.newDefaultReceivers()
     private val registered: MutableSet<CarKeyReceiver> = mutableSetOf()
 
-    private var isSessionActive = false
-    private var isLearningActive = false
+    @Volatile private var isSessionActive = false
+    @Volatile private var isCarPlayKind = false
+    @Volatile private var isLearningActive = false
+
+    val isLearning: Boolean get() = isLearningActive
+
+    /** A CarPlay session, box or native, is live. */
+    val isCarPlaySession: Boolean get() = isSessionActive && isCarPlayKind
+
+    @Volatile private var assignDialogOpen = false
+    val isAssignDialogOpen: Boolean get() = assignDialogOpen
+
+    /** Tells the service to reach, or release, the media button route. */
+    var onLearnStateChanged: (() -> Unit)? = null
 
     /**
      * Registers baseline (non-session-scoped) receivers like CarKeyBroadcastReceiver and CarBydReceiver.
@@ -18,7 +30,7 @@ class CarKeysManager {
     fun registerIdleReceivers(context: Context) {
         try {
             for (r in all) {
-                if (!r.isSupported || r.isSessionScoped)
+                if (r.isSessionScoped || !r.isSupportedOn(context))
                     continue
 
                 if (!registered.contains(r)) {
@@ -34,20 +46,22 @@ class CarKeysManager {
 
     /**
      * Called when projection session connects. Registers session-scoped receivers (e.g. CarFYTReceiver).
+     * A receiver left from an earlier session kind that this kind does not want is released first.
      */
-    fun onSessionStarted(context: Context) {
+    open fun onSessionStarted(context: Context, carPlay: Boolean) {
         isSessionActive = true
+        isCarPlayKind = carPlay
+        unregisterSessionReceivers()
         registerSessionReceivers(context)
     }
 
     /**
      * Called when projection session disconnects. Unregisters session-scoped receivers unless key learning is active.
      */
-    fun onSessionEnded() {
+    open fun onSessionEnded() {
         isSessionActive = false
-        if (!isLearningActive) {
-            unregisterSessionReceivers()
-        }
+        isCarPlayKind = false
+        unregisterSessionReceivers()
     }
 
     /**
@@ -58,6 +72,7 @@ class CarKeysManager {
         isLearningActive = true
         registerIdleReceivers(context)
         registerSessionReceivers(context)
+        onLearnStateChanged?.invoke()
     }
 
     /**
@@ -65,15 +80,20 @@ class CarKeysManager {
      */
     fun stopLearning() {
         isLearningActive = false
-        if (!isSessionActive) {
-            unregisterSessionReceivers()
-        }
+        unregisterSessionReceivers()
+        onLearnStateChanged?.invoke()
+    }
+
+    fun setAssignDialogOpen(open: Boolean) {
+        assignDialogOpen = open
+        onLearnStateChanged?.invoke()
     }
 
     private fun registerSessionReceivers(context: Context) {
         try {
             for (r in all) {
-                if (!r.isSupported || !r.isSessionScoped)
+                if (!r.isSessionScoped || !wantsSessionReceiver(r.servesLearning, isSessionActive, isLearningActive, r.servesCarPlay, isCarPlayKind) ||
+                    !r.isSupportedOn(context))
                     continue
 
                 if (!registered.contains(r)) {
@@ -87,8 +107,11 @@ class CarKeysManager {
         }
     }
 
+    /** Unregisters each session-scoped receiver that neither the session nor the keymap screen wants now. */
     private fun unregisterSessionReceivers() {
-        val toRemove = registered.filter { it.isSessionScoped }
+        val toRemove = registered.filter {
+            it.isSessionScoped && !wantsSessionReceiver(it.servesLearning, isSessionActive, isLearningActive, it.servesCarPlay, isCarPlayKind)
+        }
         for (r in toRemove) {
             try {
                 r.unregister()
@@ -105,7 +128,6 @@ class CarKeysManager {
      */
     fun unregisterAll() {
         isSessionActive = false
-        isLearningActive = false
         try {
             for (r in registered) {
                 try {
@@ -131,5 +153,16 @@ class CarKeysManager {
 
     fun isSUNeeded(): Boolean {
         return registered.any { it.isSUNeeded }
+    }
+
+    companion object {
+        /**
+         * A session-scoped receiver runs during a session, unless it is a CarPlay session and the
+         * receiver does not serve CarPlay. It runs for the keymap screen if it serves learning.
+         */
+        internal fun wantsSessionReceiver(
+            servesLearning: Boolean, sessionActive: Boolean, learning: Boolean,
+            servesCarPlay: Boolean, carPlaySession: Boolean,
+        ): Boolean = (sessionActive && (servesCarPlay || !carPlaySession)) || (learning && servesLearning)
     }
 }

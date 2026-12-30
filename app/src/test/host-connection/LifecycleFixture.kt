@@ -11,6 +11,7 @@ import com.andrerinas.openheadunit.connection.wifi.scan.WifiScanControl
 import com.andrerinas.openheadunit.connection.wifi.modes.WifiLauncherNative
 import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.NativeStrategy
 import com.andrerinas.openheadunit.utils.AppLog
+import com.andrerinas.openheadunit.utils.CarLink
 import com.andrerinas.openheadunit.utils.Settings
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -18,13 +19,15 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 private enum class DisconnectReason { CONNECTION_ENDED, SETTINGS_RESTART, PROJECTION_UNRAISED }
+// PRODUCTION END_CAUSE
+private class ProjectionConnection { val type: Type? = null; enum class Type { USB, WIFI } }
 private sealed class ConnectionState {
     object Connecting : ConnectionState()
     object Connected : ConnectionState()
     object StartingTransport : ConnectionState()
     object HandshakeComplete : ConnectionState()
     object TransportStarted : ConnectionState()
-    data class Error(val message: String) : ConnectionState()
+    class Error(val message: String) : ConnectionState() { override fun toString() = "Error(message=$message)" }
     // PRODUCTION DISCONNECTED_STATE
 
 }
@@ -37,7 +40,7 @@ private class QueuedCleanup : CoroutineDispatcher() {
 private class AapTransport(
     decoder: AudioDecoder, video: Any, manager: AudioManager, settings: Settings, notification: Any,
     context: Context, externalSsl: Any, onAaMediaMetadata: (Any, Any) -> Unit, onAaPlaybackStatus: (Any, Any) -> Unit,
-    onAaPresentationClosed: (Any) -> Unit
+    onAaPresentationClosed: (Any) -> Unit, nightOverlayState: Any? = null
 ) {
     fun retirePresentation() {}
     val aapAudio = AapAudio(decoder, manager, settings)
@@ -74,7 +77,7 @@ private class ConnectionFixture(val settings: Settings = Settings()) {
     private val queue = QueuedCleanup()
     private val _scope = CoroutineScope(SupervisorJob() + queue)
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Connected)
-    private var _connection: Any? = Any()
+    private var _connection: ProjectionConnection? = ProjectionConnection()
     private var _transport: AapTransport? = null
     @Volatile private var projectionVideoFocusSuppressed = false
     private var _disconnectJob: Job? = null
@@ -111,7 +114,7 @@ private class ConnectionFixture(val settings: Settings = Settings()) {
         reason: DisconnectReason = DisconnectReason.CONNECTION_ENDED) {}
     fun nextConnection() {
         _transport?.aapAudio?.releaseAllFocus(); Handler.runAll()
-        _transport = null; disconnectRequested = false; _connection = Any(); _connectionState.value = ConnectionState.Connected
+        _transport = null; disconnectRequested = false; _connection = ProjectionConnection(); _connectionState.value = ConnectionState.Connected
     }
     fun close() { _transport?.aapAudio?.releaseAllFocus(); audioDecoder.stop(); Handler.runAll(); _scope.cancel() }
 }
@@ -121,6 +124,7 @@ private object SessionStateIntent {
     const val REASON_SETTINGS_RESTART=4; const val REASON_USER_EXIT=1; const val REASON_LINK_LOST=2; const val REASON_PHONE_LEFT=3
 }
 private object StationStandDown { fun onSessionLive(context: Any, held: Long?) {} }
+private object Esp32RelaySession { fun shouldNotifyProjection(context: Any) = false; fun notifyProjection(up: Boolean) {} }
 private class ObserverFixture(
     wireless: Boolean = false,
     loopback: Boolean = false,
@@ -175,14 +179,22 @@ private class ObserverFixture(
     private fun onDisconnected(state: ConnectionState.Disconnected) { resourcesHeld = false }
     private fun emitSessionState(state: Int, reason: Int = 0) {}
     private fun quiesceWirelessForWiredSession() {}
+    private fun quiesceCarPlayForAaConnect() {}
+    private fun clearConnectionStagePeerName() {}
     private fun cancelProjectionRaiseDeadline() {}
-    private fun armProjectionRaiseDeadline(value: Any) {}
-    private fun launchAapProjectionActivity() = Unit
+    private fun raiseProjectionOrRunScreenless() {}
     private fun sendBroadcast(intent: Intent) {}
     private var isDestroying = false
     // PRODUCTION XYAUTO
     private fun maybeAutoResumePlaybackOnReconnect() {}
+    val carModeCalls = mutableListOf<ConnectionState>()
+    private fun syncCarMode(state: ConnectionState) { carModeCalls.add(state) }
     private fun stopDummyVpn(reason: DummyVpnPolicy.Reason) {}
+    // Records each call the production observer makes; the hold's own rules are unit-tested.
+    class HoldStub { val calls = mutableListOf<String>(); fun begin(peer: String?) { calls.add("begin") }; fun end(reason: String, afterSsl: Boolean?) { calls.add("end:$afterSsl") } }
+    val handsFreeHold = HoldStub()
+    private fun beginHandsFreeHold() { handsFreeHold.begin(null) }
+    private fun endHandsFreeHold(reason: String, disconnectReachedSsl: Boolean? = null) { handsFreeHold.end(reason, disconnectReachedSsl) }
     fun start() { observeConnectionState() }
     fun connected() { transition(ConnectionState.Connected) }
     fun transition(state: ConnectionState) { commManager.connectionState.value = state }
@@ -193,6 +205,28 @@ private class ObserverFixture(
     fun disconnected() { commManager.connectionState.value = ConnectionState.Disconnected() }
     fun close() { serviceScope.cancel() }
     // PRODUCTION OBSERVER
+}
+
+/** The production observer must end the hold on Connecting and Disconnected, and begin it once SSL is up. */
+private fun handsFreeHoldWiringRegression() {
+    val observer = ObserverFixture(wireless = true)
+    try {
+        observer.start()
+        val calls = observer.handsFreeHold.calls
+        observer.transition(ConnectionState.Connecting)
+        check(calls == listOf("end:null")) { "no end on Connecting, or it cleared the record: $calls" }
+        observer.transition(ConnectionState.Connected)
+        check(calls == listOf("end:null")) { "hold began before SSL: $calls" }
+        observer.transition(ConnectionState.HandshakeComplete)
+        check(calls == listOf("end:null", "begin")) { "no begin on HandshakeComplete: $calls" }
+        observer.disconnected()
+        check(calls == listOf("end:null", "begin", "end:false")) { "Disconnected without SSL must pass reachedSsl=false: $calls" }
+        observer.transition(ConnectionState.Disconnected(reachedSsl = true))
+        check(calls.last() == "end:true") { "Disconnected after SSL must pass reachedSsl=true: $calls" }
+        observer.transition(ConnectionState.TransportStarted)
+        check(calls.last() == "begin") { "no begin when HandshakeComplete is skipped: $calls" }
+    } finally { observer.close() }
+    println("PASS the observer begins the hands-free hold at SSL and ends it on Connecting and Disconnected")
 }
 
 /** Exercise the extracted production observer, including phases a conflated flow can skip. */
@@ -213,6 +247,7 @@ private fun scanControlObserverRegression() {
                     try {
                         observer.start()
                         check(WifiScanControl.calls.single() == WifiScanControl.Call(observer))
+                        check(observer.carModeCalls.single() is ConnectionState.Disconnected) { "Car Mode sync skipped the initial state" }
                         observer.transition(firstLive)
                         val xyExpected = if (firstLive == ConnectionState.HandshakeComplete ||
                             firstLive == ConnectionState.TransportStarted) accepted else null
@@ -220,6 +255,7 @@ private fun scanControlObserverRegression() {
                         check(WifiScanControl.calls.last() == WifiScanControl.Call(observer, accepted,
                             strategy == NativeStrategy.HOTSPOT)) { "scan start missing: SDK=$sdk phase=$firstLive" }
                         observer.disconnected()
+                        check(observer.carModeCalls.last() is ConnectionState.Disconnected) { "Car Mode sync missed the end" }
                         check(XyAutoMediaSession.calls.last().session == null)
                         check(WifiScanControl.calls.last() == WifiScanControl.Call(observer))
                         val replacement = Any()
@@ -289,6 +325,7 @@ private fun scanControlObserverRegression() {
 
 internal fun audioLifecycleBoundaryRegression() {
     scanControlObserverRegression()
+    handsFreeHoldWiringRegression()
     val suppressedObserver = ObserverFixture()
     try {
         suppressedObserver.start()

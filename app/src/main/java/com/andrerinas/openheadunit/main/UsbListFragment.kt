@@ -27,10 +27,14 @@ import com.andrerinas.openheadunit.App
 import com.andrerinas.openheadunit.R
 import com.andrerinas.openheadunit.aap.AapProjectionActivity
 import com.andrerinas.openheadunit.aap.AapService
+import com.andrerinas.openheadunit.connection.carplaybox.CarPlayBoxPolicy
 import com.andrerinas.openheadunit.connection.usb.UsbAccessoryMode
+import com.andrerinas.openheadunit.connection.usb.UsbBlacklistPolicy
+import com.andrerinas.openheadunit.connection.usb.UsbPermissionAsks
 import com.andrerinas.openheadunit.connection.usb.UsbDeviceCompat
 import com.andrerinas.openheadunit.connection.usb.UsbDeviceDiagnostics
-import com.andrerinas.openheadunit.connection.usb.UsbReceiver
+import com.andrerinas.openheadunit.connection.usb.UsbManifestFilter
+import com.andrerinas.openheadunit.utils.DisplayTargets
 import com.andrerinas.openheadunit.utils.Settings
 import com.andrerinas.openheadunit.utils.ToastUtils
 import com.google.android.material.appbar.MaterialToolbar
@@ -145,16 +149,17 @@ class UsbListFragment : Fragment() {
 
             val isBlacklisted = mSettings.isUsbDeviceBlacklisted(device.wrappedDevice)
 
-            if (device.isInAccessoryMode) {
-                holder.allowButton.setText(R.string.allowed)
-                holder.allowButton.setTextColor(ContextCompat.getColor(mContext, R.color.material_green_700))
-                holder.allowButton.isEnabled = false
-            } else if (isBlacklisted) {
+            // Blacklisted first: an accessory-mode device can carry a key, and the row must show it.
+            if (isBlacklisted) {
                 holder.allowButton.setText(R.string.blacklisted)
                 holder.allowButton.setTextColor(ContextCompat.getColor(mContext, R.color.material_red_700))
                 holder.allowButton.tag = position
                 holder.allowButton.isEnabled = true
                 holder.allowButton.setOnClickListener(this)
+            } else if (device.isInAccessoryMode) {
+                holder.allowButton.setText(R.string.allowed)
+                holder.allowButton.setTextColor(ContextCompat.getColor(mContext, R.color.material_green_700))
+                holder.allowButton.isEnabled = false
             } else {
                 if (allowedDevices.contains(device.uniqueName)) {
                     holder.allowButton.setText(R.string.allowed)
@@ -199,6 +204,17 @@ class UsbListFragment : Fragment() {
                         allowedDevices.remove(device.uniqueName)
                         mSettings.allowedDevices = allowedDevices
                         mSettings.addUsbDeviceToBlacklist(device.wrappedDevice)
+                        val notes = UsbBlacklistPolicy.notesOnAdd(
+                            UsbDeviceCompat.blacklistKey(device.wrappedDevice),
+                            UsbManifestFilter.matches(UsbDeviceCompat.describe(device.wrappedDevice)),
+                        )
+                        for (note in notes) {
+                            val text = when (note) {
+                                UsbBlacklistPolicy.Note.ONE_MODE -> R.string.usb_blacklist_one_mode
+                                UsbBlacklistPolicy.Note.ANDROID_ASKS -> R.string.usb_blacklist_android_asks
+                            }
+                            ToastUtils.showToast(mContext, text, Toast.LENGTH_LONG, force = true)
+                        }
                     }
                     else -> {
                         // Ignored -> Allowed
@@ -213,6 +229,10 @@ class UsbListFragment : Fragment() {
                     ToastUtils.showToast(mContext, R.string.blacklisted, Toast.LENGTH_SHORT, force = true)
                     return
                 }
+                if (CarPlayBoxPolicy.isBox(UsbDeviceCompat.describe(device.wrappedDevice))) {
+                    tapBox(device)
+                    return
+                }
                 AapService.instance?.liftUsbCancel("a USB device was chosen from the list")
                 if (App.provide(mContext).commManager.isConnected) {
 
@@ -221,7 +241,10 @@ class UsbListFragment : Fragment() {
                         putExtra(AapProjectionActivity.EXTRA_FOCUS, true)
                         addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
                     }
-                    mContext.startActivity(aapIntent)
+                    mContext.startActivity(
+                        aapIntent,
+                        DisplayTargets.projectionLaunchOptions(mContext, Settings(mContext)),
+                    )
                 } else if (device.isInAccessoryMode) {
                     // Device is in Accessory Mode but we are NOT connected.
                     // Start connection immediately.
@@ -260,12 +283,27 @@ class UsbListFragment : Fragment() {
                     } else {
                         ToastUtils.showToast(mContext, R.string.requesting_usb_permission, Toast.LENGTH_SHORT)
                         ContextCompat.startForegroundService(mContext, Intent(mContext, AapService::class.java))
-                        usbManager.requestPermission(
-                            device.wrappedDevice,
-                            UsbReceiver.createPermissionPendingIntent(mContext)
-                        )
+                        UsbPermissionAsks.askFromUi(mContext, device.wrappedDevice)
                     }
                 }
+            }
+        }
+
+        // A box speaks its own protocol: the Android Auto switch is never sent to it.
+        private fun tapBox(device: UsbDeviceCompat) {
+            val service = AapService.instance
+            when (CarPlayBoxPolicy.rowTap(
+                App.provide(mContext).settings.carPlayBoxEnabled,
+                service?.carPlayBoxManagerIfMade?.isLive == true,
+            )) {
+                CarPlayBoxPolicy.RowTap.RaiseScreen -> service?.raiseCarPlayBox()
+                CarPlayBoxPolicy.RowTap.SettingOff -> mContext.startActivity(Intent(mContext, SettingsActivity::class.java))
+                CarPlayBoxPolicy.RowTap.Start ->
+                    if (service != null) service.openCarPlayBoxByUser(device.wrappedDevice)
+                    else ContextCompat.startForegroundService(mContext, Intent(mContext, AapService::class.java).apply {
+                        action = AapService.ACTION_CHECK_USB
+                        putExtra(AapService.EXTRA_USER_REQUESTED, true)
+                    })
             }
         }
 

@@ -40,6 +40,7 @@ manager = 'connection/self/SelfLauncherManager.kt'
 legacy = 'connection/self/launchers/SelfLauncherLegacy.kt'
 for marker, file, declaration in [
     ('XYAUTO', 'aap/AapService.kt', 'private fun refreshXyAutoMediaPolicy('),
+    ('END_CAUSE', comm, 'enum class EndCause'),
     ('STATE', comm, 'class Disconnected('),
     ('CANCEL', comm, 'fun cancelPendingSettingsRestart()'),
     ('START', manager, 'fun start(settingsRestart:'),
@@ -77,6 +78,9 @@ fixture = fixture.replace('// SELF_END_POLICY\n', policy + '\n')
 for name in ['SelfLaunchCoalescePolicy.kt', 'SelfLaunchTimeoutPolicy.kt']:
     source = (SRC / 'connection/self' / name).read_text()
     (OUT / name).write_text(source.replace('package com.andrerinas.openheadunit.connection.self', 'package selflaunch'))
+(OUT / 'SettingsRestartRecovery.kt').write_text((SRC / 'connection/SettingsRestartRecovery.kt').read_text()
+    .replace('package com.andrerinas.openheadunit.connection', 'package selflaunch')
+    .replace('import com.andrerinas.openheadunit.utils.AppLog\n', ''))
 (OUT / 'DummyVpnStartRequests.kt').write_text((SRC / 'utils/DummyVpnStartRequests.kt').read_text().replace('package com.andrerinas.openheadunit.utils', 'package selflaunch'))
 (OUT / 'DummyVpnPolicy.kt').write_text((SRC / 'utils/DummyVpnPolicy.kt').read_text().replace('package com.andrerinas.openheadunit.utils', 'package selflaunch'))
 (OUT / 'extracted-method-sha256.json').write_text(json.dumps(methods, indent=2))
@@ -93,7 +97,8 @@ scan_sources = [SRC / 'connection/wifi/scan/ScanControlPolicy.kt',
                 HERE / 'audio-stubs/WifiLauncherNative.kt',
                 HERE / 'audio-stubs/WifiScanControl.kt',
                 HERE / 'audio-stubs/VideoFocusEvent.kt',
-                HERE / 'audio-stubs/XyAutoMediaSession.kt']
+                HERE / 'audio-stubs/XyAutoMediaSession.kt',
+                HERE / 'audio-stubs/CarLink.kt']
 subprocess.run(['java', '-cp', cp, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
                 '-no-stdlib', '-no-reflect', '-nowarn', '-classpath', cp,
                 '-d', str(OUT / 'regression.jar'), *map(str, sorted(OUT.glob('*.kt')) + scan_sources)],

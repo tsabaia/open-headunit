@@ -1,6 +1,10 @@
 package com.andrerinas.openheadunit.utils
 
+import com.andrerinas.openheadunit.connection.usb.UsbAutoStartPolicy
+import com.andrerinas.openheadunit.connection.usb.UsbPlugInPolicy
+import com.andrerinas.openheadunit.connection.usb.UsbSelectionPolicy
 import android.annotation.SuppressLint
+import com.andrerinas.openheadunit.app.ExternalPowerDisconnectPolicy
 import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
@@ -9,17 +13,32 @@ import android.hardware.usb.UsbDevice
 import android.location.Location
 import android.media.AudioManager
 import android.os.Build
+import com.andrerinas.openheadunit.aap.DimPolicy
+import com.andrerinas.openheadunit.input.InputAction
+import com.andrerinas.openheadunit.input.InputActionCodec
+import com.andrerinas.openheadunit.input.KeyBindingPolicy
 import com.andrerinas.openheadunit.input.KeyCode
+import com.andrerinas.openheadunit.input.toInputAction
 import com.andrerinas.openheadunit.main.FavoriteAppsPolicy
 import com.andrerinas.openheadunit.main.FavoriteTarget
 import com.andrerinas.openheadunit.main.HomePagesPolicy
 import com.andrerinas.openheadunit.main.HomeSurfaceOpacityPolicy
 import com.andrerinas.openheadunit.main.HomeWidgetsPolicy
 import com.andrerinas.openheadunit.input.MediaKeyRoutingPolicy
+import com.andrerinas.openheadunit.location.SpeedVolumePolicy
 import com.andrerinas.openheadunit.view.PerformanceOverlayField
 import com.andrerinas.openheadunit.view.PerformanceOverlayPolicy
 import com.andrerinas.openheadunit.decoder.video.VideoFaultInjector
+import com.andrerinas.openheadunit.decoder.video.AuxDisplayProfilePolicy
+import com.andrerinas.openheadunit.secondscreen.SecondScreenOutputPolicy
+import com.andrerinas.openheadunit.secondscreen.network.NetworkStreamPolicy
+import com.andrerinas.openheadunit.secondscreen.rtp.RtpDestinationPolicy
+import com.andrerinas.openheadunit.secondscreen.rtp.RtpRefreshPolicy
+import com.andrerinas.openheadunit.secondscreen.ms912x.Ms912xMode
+import com.andrerinas.openheadunit.secondscreen.ms912x.Ms912xModes
+import com.andrerinas.openheadunit.secondscreen.ms912x.Ms912xWireFormat
 import com.andrerinas.openheadunit.decoder.video.DeviceMemoryProfile
+import com.andrerinas.openheadunit.decoder.audio.AudioRoutingPolicy
 import com.andrerinas.openheadunit.decoder.audio.PlaybackFocusPolicy
 import com.andrerinas.openheadunit.aap.VehicleTypePolicy
 import com.andrerinas.openheadunit.aap.protocol.proto.Control
@@ -33,10 +52,14 @@ import com.andrerinas.openheadunit.connection.wifi.direct.StationStandDownReasse
 import com.andrerinas.openheadunit.connection.wifi.direct.StoredP2pIdentity
 import com.andrerinas.openheadunit.connection.wifi.modes.helper.HelperStrategy
 import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.NativeDriverSelectionPolicy
+import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.LocalHotspotPolicy
 import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.NativeStrategy
+import com.andrerinas.openheadunit.connection.carplaynative.wireless.CarPlayWirelessLink
 import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.SoftApAddressRecord
 import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.SoftApAdvertisedEndpoint
+import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.WakePlanPolicy
 import com.andrerinas.openheadunit.connection.wifi.WifiLauncherMode
+import com.andrerinas.openheadunit.connection.wifi.HeadunitServerNetwork
 
 class Settings(private val context: Context) {
 
@@ -59,6 +82,11 @@ class Settings(private val context: Context) {
     var isAdvancedSettingsActive: Boolean
         get() = prefs.getBoolean("advanced-settings-active", false)
         set(value) { prefs.edit().putBoolean("advanced-settings-active", value).apply() }
+
+    /** The settings rail folded to its icons. A view choice, so it saves at once. */
+    var settingsRailCollapsed: Boolean
+        get() = prefs.getBoolean("settings-rail-collapsed", false)
+        set(value) { prefs.edit().putBoolean("settings-rail-collapsed", value).apply() }
 
     var allowedDevices: Set<String>
         @Synchronized get() = prefs.getStringSet("allow-devices", null)?.toSet() ?: emptySet()
@@ -185,10 +213,16 @@ class Settings(private val context: Context) {
             prefs.edit().putInt("aa-exit-action", action.value).apply()
         }
 
+    /** Exit and the projection Stop end the service instead of only the session. Off by default. */
+    var exitStopsEverything: Boolean
+        get() = prefs.getBoolean("exit-stops-everything", false)
+        set(value) { prefs.edit().putBoolean("exit-stops-everything", value).apply() }
+
     enum class ExitAction(val value: Int) {
         OEM_LAUNCHER(0),
         APP_HOME(1),
-        DISCONNECT(2);
+        DISCONNECT(2),
+        EXIT_DIALOG(3);
 
         companion object {
             private val map = values().associateBy(ExitAction::value)
@@ -197,9 +231,9 @@ class Settings(private val context: Context) {
     }
 
     // Forced scale for older devices (SurfaceView fix)
-    var forcedScale: Boolean
-        get() = prefs.getBoolean("forced_scale", false)
-        set(value) { prefs.edit().putBoolean("forced_scale", value).apply() }
+    // `forced_scale` was removed as a live setting (the normal SurfaceView layout path handles
+    // Android < 7 cleanly without it). The old preference key is still read once above when
+    // migrating legacy `stretch_to_fill` users into `video-fit-mode`.
 
     // HUD Mode (Horizontal flip for windshield reflection)
     var hudMirroring: Boolean
@@ -250,6 +284,22 @@ class Settings(private val context: Context) {
             prefs.edit().putBoolean("show-navigation-notifications", value).apply()
         }
 
+    /**
+     * Apps the user named to get their own copy of the navigation update broadcast, addressed with
+     * `setPackage()`. Empty by default, which keeps the broadcast to the signature permission only.
+     * See [com.andrerinas.openheadunit.aap.NavigationUpdateSharePolicy] for who actually gets it.
+     *
+     * Inert on the Play Store flavor: [NavigationShareControl.isAvailable] is false there, so the
+     * row is never rendered and nothing is sent to these packages.
+     *
+     * Not in backups and not writable through external configuration (see
+     * [SettingsBackupManager]): naming an app is a data-sharing grant, so only the user makes it,
+     * on this unit. A settings reset still clears it.
+     */
+    var navigationUpdateSharePackages: Set<String>
+        get() = prefs.getStringSet(KEY_NAVIGATION_UPDATE_SHARE_PACKAGES, null)?.toSet() ?: emptySet()
+        set(value) { prefs.edit().putStringSet(KEY_NAVIGATION_UPDATE_SHARE_PACKAGES, value).apply() }
+
     /** Mirror phone now-playing (title, artist, duration, art) in the system media session. */
     var syncMediaSessionWithAaMetadata: Boolean
         get() = prefs.getBoolean(KEY_SYNC_MEDIA_SESSION_AA_METADATA, false)
@@ -265,16 +315,79 @@ class Settings(private val context: Context) {
         }
 
     /**
-     * In Self Mode, put the projection back on top when a call covers it.
+     * Keep a call screen off the projection: Android Auto's own call UI is already on it.
      *
-     * Android Auto's own call UI is already on the projected surface, so the phone's call screen
-     * only hides it. Self Mode only: anywhere else the call screen is on the phone, not on the
-     * head unit.
+     * In Self Mode the projection comes back over the phone's call screen. On an FYT unit, in
+     * every mode, the unit is asked not to draw its own call bar or page.
      */
     var raiseProjectionDuringCall: Boolean
         get() = prefs.getBoolean("raise-projection-during-call", true)
         set(value) {
             prefs.edit().putBoolean("raise-projection-during-call", value).apply()
+        }
+
+    /**
+     * Keep this unit's own hands-free client off the phone during a session, so calls stay on the
+     * phone. Call sound then comes from the phone, not the car speakers.
+     */
+    var keepCallsOnPhone: Boolean
+        get() = prefs.getBoolean("keep-calls-on-phone", false)
+        set(value) {
+            prefs.edit().putBoolean("keep-calls-on-phone", value).apply()
+        }
+
+    /**
+     * Show the projection over the lock screen. While the unit is locked nothing reaches the phone:
+     * touches, keys and scroll are held back (see [com.andrerinas.openheadunit.input.LockedInputPolicy]),
+     * so the map and directions can be read but nothing can be opened. Off by default.
+     */
+    var showOverLockScreen: Boolean
+        get() = prefs.getBoolean("show-over-lock-screen", false)
+        set(value) {
+            prefs.edit().putBoolean("show-over-lock-screen", value).apply()
+        }
+
+    /**
+     * With [showOverLockScreen] on, a locked unit shows the night overlay (clock, next turn and
+     * playing track as text) in place of the projection; see
+     * [com.andrerinas.openheadunit.input.LockedViewPolicy]. Off by default.
+     */
+    var nightOverlayWhileLocked: Boolean
+        get() = prefs.getBoolean("night-overlay-while-locked", false)
+        set(value) {
+            prefs.edit().putBoolean("night-overlay-while-locked", value).apply()
+        }
+
+    /**
+     * The view a locked unit chose last by a two-finger swipe: true for the night overlay (swipe
+     * down), false for the map (swipe up). Kept for the next lock; runtime state, not backed up.
+     */
+    var lockedOverlayChosen: Boolean
+        get() = prefs.getBoolean("locked-overlay-chosen", true)
+        set(value) {
+            prefs.edit().putBoolean("locked-overlay-chosen", value).apply()
+        }
+
+    /**
+     * Two-finger gestures on a locked unit shown over the lock screen: swipe for the next or
+     * previous track, tap for play or pause. They are sent as media keys, never as touches; see
+     * [com.andrerinas.openheadunit.input.LockedGestureTracker]. Off by default.
+     */
+    var lockedGestures: Boolean
+        get() = prefs.getBoolean("locked-gestures", false)
+        set(value) {
+            prefs.edit().putBoolean("locked-gestures", value).apply()
+        }
+
+    /**
+     * Seconds without touch after which an unlocked projection locks the unit again; 0 is off.
+     * Needs "Show over lock screen" and the screen-off device admin grant; see
+     * [com.andrerinas.openheadunit.input.IdleRelockPolicy].
+     */
+    var relockIdleSeconds: Int
+        get() = prefs.getInt("relock-idle-seconds", 0)
+        set(value) {
+            prefs.edit().putInt("relock-idle-seconds", value).apply()
         }
 
     var nightMode: NightMode
@@ -292,11 +405,98 @@ class Settings(private val context: Context) {
             prefs.edit().putInt("night-mode-threshold-lux", value).apply()
         }
 
+    var lightSensorHysteresisPercent: Int
+        get() = prefs.getInt(
+            "light-sensor-hysteresis-percent",
+            LightSensorNightPolicy.DEFAULT_HYSTERESIS_PERCENT
+        ).coerceIn(
+            LightSensorNightPolicy.MIN_HYSTERESIS_PERCENT,
+            LightSensorNightPolicy.MAX_HYSTERESIS_PERCENT
+        )
+        set(value) {
+            prefs.edit().putInt(
+                "light-sensor-hysteresis-percent",
+                value.coerceIn(
+                    LightSensorNightPolicy.MIN_HYSTERESIS_PERCENT,
+                    LightSensorNightPolicy.MAX_HYSTERESIS_PERCENT
+                )
+            ).apply()
+        }
+
+    var lightSensorSwitchDelaySec: Int
+        get() = prefs.getInt(
+            "light-sensor-switch-delay-sec",
+            LightSensorNightPolicy.DEFAULT_DELAY_SEC
+        ).coerceIn(
+            LightSensorNightPolicy.MIN_DELAY_SEC,
+            LightSensorNightPolicy.MAX_DELAY_SEC
+        )
+        set(value) {
+            prefs.edit().putInt(
+                "light-sensor-switch-delay-sec",
+                value.coerceIn(
+                    LightSensorNightPolicy.MIN_DELAY_SEC,
+                    LightSensorNightPolicy.MAX_DELAY_SEC
+                )
+            ).apply()
+        }
+
     var nightModeThresholdBrightness: Int
         get() = prefs.getInt("night-mode-threshold-brightness", 100)
         set(value) {
             prefs.edit().putInt("night-mode-threshold-brightness", value).apply()
         }
+
+    /**
+     * Inverts interpretation of Settings.System.car_mode for ILL+ mode.
+     * Default mapping: 0 = day, non-zero = night.
+     */
+    var carSignalInvert: Boolean
+        get() = prefs.getBoolean("car-signal-invert", false)
+        set(value) {
+            prefs.edit().putBoolean("car-signal-invert", value).apply()
+        }
+
+    /** Which [ThemeSignalProfile] the "System theme signal" app theme reads: a preset id or custom. */
+    var themeSignalProfileId: String
+        get() = prefs.getString("theme-signal-profile", ThemeSignalProfile.BAIC_BJ30_ID) ?: ThemeSignalProfile.BAIC_BJ30_ID
+        set(value) { prefs.edit().putString("theme-signal-profile", value).apply() }
+
+    var themeSignalCustomKey: String
+        get() = prefs.getString("theme-signal-custom-key", "") ?: ""
+        set(value) { prefs.edit().putString("theme-signal-custom-key", value.trim()).apply() }
+
+    var themeSignalCustomNamespace: ThemeSignalProfile.Namespace
+        get() = ThemeSignalProfile.Namespace.fromInt(prefs.getInt("theme-signal-custom-namespace", 0))
+        set(value) { prefs.edit().putInt("theme-signal-custom-namespace", value.value).apply() }
+
+    var themeSignalCustomDark: Int
+        get() = prefs.getInt("theme-signal-custom-dark", 1)
+        set(value) { prefs.edit().putInt("theme-signal-custom-dark", value).apply() }
+
+    var themeSignalCustomLight: Int
+        get() = prefs.getInt("theme-signal-custom-light", 0)
+        set(value) { prefs.edit().putInt("theme-signal-custom-light", value).apply() }
+
+    /** The profile in use: the chosen preset, or the custom one (null while its key is empty). */
+    val themeSignalProfile: ThemeSignalProfile?
+        get() {
+            ThemeSignalProfile.preset(themeSignalProfileId)?.let { return it }
+            val key = themeSignalCustomKey
+            if (key.isEmpty()) return null
+            return ThemeSignalProfile(
+                id = ThemeSignalProfile.CUSTOM_ID,
+                key = key,
+                namespace = themeSignalCustomNamespace,
+                darkValues = setOf(themeSignalCustomDark),
+                lightValues = setOf(themeSignalCustomLight)
+            )
+        }
+
+    fun resolveCarSignalNight(carMode: Int): Boolean {
+        val defaultNight = carMode != 0
+        return if (carSignalInvert) !defaultNight else defaultNight
+    }
 
     var keyCodes: MutableMap<Int, Int>
         get() {
@@ -313,6 +513,36 @@ class Settings(private val context: Context) {
         set(codesMap) {
             val list: List<String> = codesMap.map { "${it.key}-${it.value}" }
             prefs.edit().putStringSet("key-codes", list.toSet()).apply()
+        }
+
+    /**
+     * What each physical key does (physical key code → action), stored as `"<physical>=<action>"`
+     * with [InputActionCodec]. Until it is first written, it is read from the older [keyCodes] map,
+     * so mappings learned before bindings existed keep working.
+     */
+    var keyBindings: Map<Int, InputAction>
+        get() {
+            val stored = prefs.getStringSet(KEY_BINDINGS, null)
+            if (stored == null) {
+                if (!prefs.contains("key-codes")) return emptyMap()
+                val migrated = KeyBindingPolicy.fromLegacy(keyCodes)
+                keyBindings = migrated
+                return migrated
+            }
+            val map = mutableMapOf<Int, InputAction>()
+            for (entry in stored) {
+                val separator = entry.indexOf('=')
+                if (separator <= 0) continue
+                val physical = entry.substring(0, separator).toIntOrNull() ?: continue
+                val action = InputActionCodec.decode(entry.substring(separator + 1))
+                if (action != InputAction.None) map[physical] = action
+            }
+            return map
+        }
+        set(bindings) {
+            val set = bindings.filterValues { it != InputAction.None }
+                .map { (physical, action) -> "$physical=${InputActionCodec.encode(action)}" }.toSet()
+            prefs.edit().putStringSet(KEY_BINDINGS, set).apply()
         }
 
     var exporterLogLevel: LogExporter.LogLevel
@@ -384,10 +614,36 @@ class Settings(private val context: Context) {
             prefs.edit().putInt("dpi-pixel-density", value).apply()
         }
 
-    /** The DPI screen's "Use anyway": send a stored DPI above the canvas floor (HUIG or portrait) as is. */
+    /** Separate DPI setting for Apple CarPlay (Native CarPlay and USB CarPlay Box). 0 = Auto. */
+    var carPlayDpi: Int
+        get() = prefs.getInt("carplay-dpi", 0)
+        set(value) {
+            prefs.edit().putInt("carplay-dpi", value).apply()
+        }
+
+    /** The layout Auto works inside, a [DisplayLayoutPolicy.Pane] name; empty is the plain Automatic. */
+    var dpiAutoLayout: String
+        get() = prefs.getString("dpi-auto-layout", "") ?: ""
+        set(value) { prefs.edit().putString("dpi-auto-layout", value).apply() }
+
+    val dpiAutoLayoutPane: DisplayLayoutPolicy.Pane? get() = DisplayLayoutPolicy.Pane.fromStored(dpiAutoLayout)
+
+    /** The DPI screen's landscape "Use anyway": send a stored DPI above the HUIG canvas floor as is. */
     var dpiFloorOverride: Boolean
         get() = prefs.getBoolean("dpi-floor-override", false)
         set(value) { prefs.edit().putBoolean("dpi-floor-override", value).apply() }
+
+    /** The DPI screen's "Use anyway" in portrait: send a stored DPI above the touch cap. */
+    var dpiPortraitOverride: Boolean
+        get() = prefs.getBoolean("dpi-portrait-override", false)
+        set(value) { prefs.edit().putBoolean("dpi-portrait-override", value).apply() }
+
+    /** The "Use anyway" flag of one orientation; neither orientation reads the other's. */
+    fun dpiOverride(portrait: Boolean): Boolean = if (portrait) dpiPortraitOverride else dpiFloorOverride
+
+    fun setDpiOverride(portrait: Boolean, value: Boolean) {
+        if (portrait) dpiPortraitOverride = value else dpiFloorOverride = value
+    }
 
     /** The wizard's screen size, a [SystemOptimizer.DisplaySizePreset] name; null until picked. */
     var displaySizePreset: String?
@@ -441,12 +697,6 @@ class Settings(private val context: Context) {
     var wifiRestartAdbVerified: Boolean
         get() = prefs.getBoolean("wifi-restart-adb-verified", false)
         set(value) = prefs.edit().putBoolean("wifi-restart-adb-verified", value).apply()
-
-    var fakeSpeed: Boolean
-        get() = prefs.getBoolean("fake_speed", true)
-        set(value) {
-            prefs.edit().putBoolean("fake_speed", value).apply()
-        }
 
     var gestureHintShown: Boolean
         get() = prefs.getBoolean("gesture_hint_shown", false)
@@ -530,6 +780,90 @@ class Settings(private val context: Context) {
             return FullscreenMode.fromInt(value) ?: FullscreenMode.IMMERSIVE
         }
         set(value) { prefs.edit().putInt("fullscreen-mode", value.value).apply() }
+
+    var leftTwoFingerGesture: GestureAction
+        get() = GestureAction.fromInt(prefs.getInt("left-two-finger-gesture", GestureAction.EXIT_DIALOG.value))
+            ?: GestureAction.EXIT_DIALOG
+        set(value) { prefs.edit().putInt("left-two-finger-gesture", value.value).apply() }
+
+    var rightTwoFingerGesture: GestureAction
+        get() = GestureAction.fromInt(prefs.getInt("right-two-finger-gesture", GestureAction.TOGGLE_FULLSCREEN.value))
+            ?: GestureAction.TOGGLE_FULLSCREEN
+        set(value) { prefs.edit().putInt("right-two-finger-gesture", value.value).apply() }
+
+    var longPressTwoFingerGesture: GestureAction
+        get() = GestureAction.fromInt(prefs.getInt("long-press-two-finger-gesture", GestureAction.DISABLED.value))
+            ?: GestureAction.DISABLED
+        set(value) { prefs.edit().putInt("long-press-two-finger-gesture", value.value).apply() }
+
+    var leftTapTwoFingerGesture: GestureAction
+        get() = GestureAction.fromInt(prefs.getInt("left-tap-two-finger-gesture", GestureAction.DIM_SCREEN.value))
+            ?: GestureAction.DIM_SCREEN
+        set(value) { prefs.edit().putInt("left-tap-two-finger-gesture", value.value).apply() }
+
+    var rightTapTwoFingerGesture: GestureAction
+        get() = GestureAction.fromInt(prefs.getInt("right-tap-two-finger-gesture", GestureAction.NIGHT_OVERLAY.value))
+            ?: GestureAction.NIGHT_OVERLAY
+        set(value) { prefs.edit().putInt("right-tap-two-finger-gesture", value.value).apply() }
+
+    var downTwoFingerGesture: GestureAction
+        get() = GestureAction.fromInt(prefs.getInt("down-two-finger-gesture", GestureAction.DISABLED.value))
+            ?: GestureAction.DISABLED
+        set(value) { prefs.edit().putInt("down-two-finger-gesture", value.value).apply() }
+
+    var gestureEdgeZone: GestureEdgeZone
+        get() = GestureEdgeZone.fromInt(prefs.getInt("gesture-edge-zone", GestureEdgeZone.NORMAL.value))
+            ?: GestureEdgeZone.NORMAL
+        set(value) { prefs.edit().putInt("gesture-edge-zone", value.value).apply() }
+
+    /**
+     * What a gesture does. Read from its `gesture-action-*` string once one was saved, and from the
+     * older Int value (or its default) until then.
+     */
+    fun gestureAction(slot: GestureSlot): InputAction {
+        prefs.getString(slot.key, null)?.let { return InputActionCodec.decode(it) }
+        val legacy = GestureAction.fromInt(prefs.getInt(slot.legacyKey, slot.legacyDefault.value))
+            ?: slot.legacyDefault
+        return legacy.toInputAction()
+    }
+
+    fun setGestureAction(slot: GestureSlot, action: InputAction) {
+        prefs.edit().putString(slot.key, InputActionCodec.encode(action)).apply()
+    }
+
+    /** Removes the stored values so the defaults stay live. */
+    fun resetGestureSettings() {
+        prefs.edit().apply {
+            for (key in GESTURE_KEYS) remove(key)
+        }.apply()
+    }
+
+    var dimOpacityPercent: Int
+        get() = prefs.getInt("dim-opacity-percent", DimPolicy.DEFAULT_PERCENT)
+            .takeIf { it in DimPolicy.MIN_PERCENT..DimPolicy.MAX_PERCENT } ?: DimPolicy.DEFAULT_PERCENT
+        set(value) { prefs.edit().putInt("dim-opacity-percent", value).apply() }
+
+    var nightOverlayTextSize: NightOverlayTextSize
+        get() = NightOverlayTextSize.fromInt(prefs.getInt("night-overlay-text-size", NightOverlayTextSize.NORMAL.value))
+            ?: NightOverlayTextSize.NORMAL
+        set(value) { prefs.edit().putInt("night-overlay-text-size", value.value).apply() }
+
+    var nightOverlayShowClock: Boolean
+        get() = prefs.getBoolean("night-overlay-show-clock", true)
+        set(value) { prefs.edit().putBoolean("night-overlay-show-clock", value).apply() }
+
+    var nightOverlayShowNavigation: Boolean
+        get() = prefs.getBoolean("night-overlay-show-navigation", true)
+        set(value) { prefs.edit().putBoolean("night-overlay-show-navigation", value).apply() }
+
+    var nightOverlayShowTrack: Boolean
+        get() = prefs.getBoolean("night-overlay-show-track", true)
+        set(value) { prefs.edit().putBoolean("night-overlay-show-track", value).apply() }
+
+    var nightOverlayBackground: NightOverlayBackground
+        get() = NightOverlayBackground.fromInt(prefs.getInt("night-overlay-background", NightOverlayBackground.BLACK.value))
+            ?: NightOverlayBackground.BLACK
+        set(value) { prefs.edit().putInt("night-overlay-background", value.value).apply() }
 
     @Deprecated("Use fullscreenMode instead")
     var startInFullscreenMode: Boolean
@@ -694,6 +1028,31 @@ class Settings(private val context: Context) {
     var keepDummyVpnDuringSession: Boolean
         get() = prefs.getBoolean("keep-dummy-vpn-during-session", false)
         set(value) { prefs.edit().putBoolean("keep-dummy-vpn-during-session", value).apply() }
+
+    /** Opens a plugged-in CarPlay box instead of ignoring it. Off until a real box and iPhone pass. */
+    var carPlayBoxEnabled: Boolean
+        get() = prefs.getBoolean("carplay-box-enabled", false)
+        set(value) { prefs.edit().putBoolean("carplay-box-enabled", value).apply() }
+
+    /** Opens an iPhone itself, with no box. Off until an iPhone round passes. */
+    var carPlayNativeEnabled: Boolean
+        get() = prefs.getBoolean("carplay-native-enabled", false)
+        set(value) { prefs.edit().putBoolean("carplay-native-enabled", value).apply() }
+
+    /** Which network wireless CarPlay puts the iPhone on. WiFi Direct unless the user picks a named network. */
+    var carPlayWirelessLink: CarPlayWirelessLink
+        get() = CarPlayWirelessLink.byIdOrDefault(prefs.getInt("carplay-wireless-link", -1))
+        set(value) { prefs.edit().putInt("carplay-wireless-link", value.id).apply() }
+
+    /** The named network's SSID; empty takes the network the unit has joined. */
+    var carPlayNetworkSsid: String
+        get() = prefs.getString("carplay-network-ssid", "") ?: ""
+        set(value) { prefs.edit().putString("carplay-network-ssid", value).apply() }
+
+    /** The named network's WPA2 password, sent to the iPhone over Bluetooth. Never exported. */
+    var carPlayNetworkPassword: String
+        get() = prefs.getString(KEY_CARPLAY_NETWORK_PASSWORD, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_CARPLAY_NETWORK_PASSWORD, value).apply() }
 
     /**
      * Whether this unit leaves its own WiFi network for the WiFi Direct bring-up, as a
@@ -863,10 +1222,14 @@ class Settings(private val context: Context) {
             val ip = prefs.getString("soft-ap-last-ip", null) ?: return null
             val digest = prefs.getString("soft-ap-last-psk-digest", null) ?: return null
             val boot = prefs.getInt("soft-ap-ip-boot", -1).takeIf { it >= 0 }
-            return SoftApAddressRecord(ip, digest, boot, prefs.getBoolean("soft-ap-ip-spanned-boot", false))
+            return SoftApAddressRecord(
+                ip, digest, boot, prefs.getBoolean("soft-ap-ip-spanned-boot", false),
+                bssid = prefs.getString("soft-ap-ip-bssid", null),
+            )
         }
         set(value) {
             prefs.edit()
+                .putString("soft-ap-ip-bssid", value?.bssid)
                 .putString("soft-ap-last-ip", value?.ip)
                 .putString("soft-ap-last-psk-digest", value?.passphraseDigest)
                 .putInt("soft-ap-ip-boot", value?.bootCount ?: -1)
@@ -966,17 +1329,23 @@ class Settings(private val context: Context) {
         set(value) { prefs.edit().putInt("wifi-direct-group-name-changes", value).apply() }
 
     /**
-     * Set once three wireless sessions in a row set up every channel and rendered nothing.
+     * Set once three wireless sessions in a row on one link set up every channel and rendered nothing.
      *
      * The conclusion rather than the counter, the way `playback-focus-self-defeating` is: the
      * streak itself is [com.andrerinas.openheadunit.connection.VideoStarvationPolicy]'s and lives
      * in memory. Cleared only by the user changing the resolution or the frame rate, because the
      * cap is what makes the session render and clearing it on a rendering session would earn it
-     * again every time.
+     * again every time. Read it through CommManager.linkProvedTooSlow, which applies it to the
+     * session's link.
      */
-    var videoProfileStarvationCap: Boolean
+    var videoProfileStarvationCapStored: Boolean
         get() = prefs.getBoolean("video-profile-starvation-cap", false)
         set(value) { prefs.edit().putBoolean("video-profile-starvation-cap", value).apply() }
+
+    /** The links [videoProfileStarvationCapStored] covers, encoded by VideoStarvationPolicy. Empty means every link, which is how a cap stored before links were kept reads. */
+    var videoProfileStarvationCapLinks: Set<String>
+        get() = prefs.getStringSet("video-profile-starvation-cap-links", null)?.toSet() ?: emptySet()
+        set(value) { prefs.edit().putStringSet("video-profile-starvation-cap-links", HashSet(value)).apply() }
 
     /**
      * Asks the decoder for low-latency mode, through whichever key its vendor understands.
@@ -1008,6 +1377,11 @@ class Settings(private val context: Context) {
     var debugVideoFeedHoldMs: Int
         get() = prefs.getInt("debug-video-feed-hold-ms", 0)
         set(value) { prefs.edit().putInt("debug-video-feed-hold-ms", value.coerceIn(0, 250)).apply() }
+
+    /** One-shot: the next USB bulk read is discarded as failed. Set only by the automation receiver. */
+    var debugUsbReadFault: Boolean
+        get() = prefs.getBoolean("debug-usb-read-fault", false)
+        set(value) { prefs.edit().putBoolean("debug-usb-read-fault", value).apply() }
 
     /** One in this many of the targeted messages is faulted. See [debugVideoFaultInjection]. */
     var debugVideoFaultRate: Int
@@ -1065,6 +1439,16 @@ class Settings(private val context: Context) {
         get() = VehicleTypePolicy.sanitised(prefs.getInt("vehicle-type", VehicleTypePolicy.CAR))
         set(value) { prefs.edit().putInt("vehicle-type", value).apply() }
 
+    /**
+     * The car's own Bluetooth devices - its stereo, not the phone. While one is connected the unit
+     * announces a car whatever [vehicleType] says, so one unit can serve a car and a two-wheeler.
+     * Empty leaves the pick alone. Read after unlock only, so no device-protected mirror.
+     * See CarLinkPolicy.
+     */
+    var carBluetoothDeviceMacs: Set<String>
+        get() = prefs.getStringSet("vehicle-car-bt-macs", null) ?: emptySet()
+        set(value) { prefs.edit().putStringSet("vehicle-car-bt-macs", value).apply() }
+
     var headUnitMake: String
         get() = prefs.getString("head-unit-make", "Google")!!
         set(value) { prefs.edit().putString("head-unit-make", value).apply() }
@@ -1084,6 +1468,10 @@ class Settings(private val context: Context) {
     var hideClock: Boolean
         get() = prefs.getBoolean("hide-clock", false)
         set(value) { prefs.edit().putBoolean("hide-clock", value).apply() }
+
+    var hideExitButton: Boolean
+        get() = prefs.getBoolean("hide-exit-button", false)
+        set(value) { prefs.edit().putBoolean("hide-exit-button", value).apply() }
 
     // 0 = Manual, 1 = Auto (Headunit Server), 2 = Helper (Wifi Launcher), 3 = Native AA
     var wifiConnectionMode: WifiLauncherMode
@@ -1108,6 +1496,11 @@ class Settings(private val context: Context) {
         get() = prefs.getString("video-codec", "Auto")!!
         set(value) { prefs.edit().putString("video-codec", value).apply() }
 
+    /** Requests only GAL 1.2, as releases before negotiation did. Applies at the next connection. */
+    var galCompatibilityMode: Boolean
+        get() = prefs.getBoolean("gal-compatibility-mode", false)
+        set(value) { prefs.edit().putBoolean("gal-compatibility-mode", value).apply() }
+
     var fpsLimit: Int
         get() = prefs.getInt("fps-limit", 60)
         set(value) { prefs.edit().putInt("fps-limit", value).apply() }
@@ -1120,13 +1513,137 @@ class Settings(private val context: Context) {
         get() = prefs.getBoolean("narrow-band-profile-cap", true)
         set(value) { prefs.edit().putBoolean("narrow-band-profile-cap", value).apply() }
 
+    /** Which Android display the projection uses, by [DisplayTargetPolicy.Mode] ordinal. */
+    var preferredDisplayMode: Int
+        get() = prefs.getInt("preferred-display-mode", DisplayTargetPolicy.Mode.DEFAULT.ordinal)
+        set(value) { prefs.edit().putInt("preferred-display-mode", value).apply() }
+
+    /** The display id the user picked, honoured only while [preferredDisplayMode] is SECONDARY. */
+    var preferredDisplayId: Int
+        get() = prefs.getInt("preferred-display-id", DisplayTargetPolicy.DEFAULT_DISPLAY_ID)
+        set(value) { prefs.edit().putInt("preferred-display-id", value).apply() }
+
+    /**
+     * Whether to ask the phone for a second video stream for an auxiliary display. Off by default,
+     * and while off the service discovery bytes do not change.
+     */
+    var auxDisplayEnabled: Boolean
+        get() = prefs.getBoolean("aux-display-enabled", false)
+        set(value) { prefs.edit().putBoolean("aux-display-enabled", value).apply() }
+
+    /** Where the second stream goes: an Android display, the network, or a USB adapter. */
+    var auxOutput: SecondScreenOutputPolicy.Output
+        get() = SecondScreenOutputPolicy.Output.of(prefs.getString("aux-output", null))
+        set(value) { prefs.edit().putString("aux-output", value.name).apply() }
+
+    /** Which of [SecondScreenOutputPolicy.NETWORK_SIZES] a network receiver is sent. */
+    var auxNetworkSize: Int
+        get() = prefs.getInt("aux-network-size", 0)
+        set(value) { prefs.edit().putInt("aux-network-size", value).apply() }
+
+    /**
+     * The part of the network stream's frame a receiver shows, for a panel that is not a standard
+     * shape; 0 is the whole frame. See [SecondScreenOutputPolicy.networkPictureTarget].
+     */
+    var auxNetworkPictureWidth: Int
+        get() = prefs.getInt("aux-network-picture-width", 0)
+        set(value) { prefs.edit().putInt("aux-network-picture-width", value).apply() }
+
+    var auxNetworkPictureHeight: Int
+        get() = prefs.getInt("aux-network-picture-height", 0)
+        set(value) { prefs.edit().putInt("aux-network-picture-height", value).apply() }
+
+    /** The TCP port the network stream listens on. */
+    var auxNetworkPort: Int
+        get() = NetworkStreamPolicy.portOrDefault(prefs.getInt("aux-network-port", NetworkStreamPolicy.DEFAULT_PORT))
+        set(value) { prefs.edit().putInt("aux-network-port", value).apply() }
+
+    /** The IPv4 address the RTP push sends to; empty until the user types one. */
+    var auxRtpDestination: String
+        get() = prefs.getString("aux-rtp-destination", RtpDestinationPolicy.DEFAULT_DESTINATION) ?: RtpDestinationPolicy.DEFAULT_DESTINATION
+        set(value) { prefs.edit().putString("aux-rtp-destination", value).apply() }
+
+    /** The UDP port the RTP push sends to. */
+    var auxRtpPort: Int
+        get() = RtpDestinationPolicy.portOrDefault(prefs.getInt("aux-rtp-port", RtpDestinationPolicy.DEFAULT_PORT))
+        set(value) { prefs.edit().putInt("aux-rtp-port", value).apply() }
+
+    /** Seconds between the RTP push's keyframe requests while none arrives; 0 is off.
+     * Stored in milliseconds; the pre-4.2 seconds value is migrated once. */
+    var auxRtpRefreshMs: Long
+        get() = RtpRefreshPolicy.intervalOrDefault(migratedRtpRefreshMs())
+        set(value) { prefs.edit().putLong("aux-rtp-refresh-ms", value).apply() }
+
+    private fun migratedRtpRefreshMs(): Long {
+        if (prefs.contains("aux-rtp-refresh-ms")) return prefs.getLong("aux-rtp-refresh-ms", RtpRefreshPolicy.DEFAULT_INTERVAL_MS)
+        val oldSeconds = prefs.getInt("aux-rtp-refresh-seconds", -1)
+        if (oldSeconds >= 0) {
+            val ms = RtpRefreshPolicy.intervalOrDefault(oldSeconds * 1000L)
+            prefs.edit().putLong("aux-rtp-refresh-ms", ms).remove("aux-rtp-refresh-seconds").apply()
+            return ms
+        }
+        return RtpRefreshPolicy.DEFAULT_INTERVAL_MS
+    }
+
+    /** The stream's own profile and parameter sets for the settings SDP; empty until a session ran. */
+    var auxRtpStreamParameters: String
+        get() = prefs.getString("aux-rtp-stream-parameters", "") ?: ""
+        set(value) { prefs.edit().putString("aux-rtp-stream-parameters", value).apply() }
+
+    /** The MacroSilicon adapter's HDMI mode; the chip does not scale, so this is the panel's size. */
+    var ms912xMode: Ms912xMode
+        get() = Ms912xModes.modeOf(prefs.getString("ms912x-mode", null))
+        set(value) { prefs.edit().putString("ms912x-mode", value.name).apply() }
+
+    /** The pixel format sent to the MacroSilicon adapter. */
+    var ms912xFormat: Ms912xWireFormat
+        get() = Ms912xModes.formatOf(prefs.getString("ms912x-format", null))
+        set(value) { prefs.edit().putString("ms912x-format", value.name).apply() }
+
+    /**
+     * The size the Open Headunit USB display last reported, so it can be announced when the device
+     * cannot be asked in time. Null until one has answered.
+     */
+    var usbDisplayLastTarget: SecondScreenOutputPolicy.Target?
+        get() {
+            val w = prefs.getInt("usb-display-width", 0)
+            val h = prefs.getInt("usb-display-height", 0)
+            return if (w > 0 && h > 0) SecondScreenOutputPolicy.Target(w, h, prefs.getInt("usb-display-dpi", 160)) else null
+        }
+        set(value) {
+            prefs.edit()
+                .putInt("usb-display-width", value?.widthPx ?: 0)
+                .putInt("usb-display-height", value?.heightPx ?: 0)
+                .putInt("usb-display-dpi", value?.densityDpi ?: 160)
+                .apply()
+        }
+
+    /** The Android display the auxiliary stream is shown on. */
+    var auxDisplayId: Int
+        get() = prefs.getInt("aux-display-id", DisplayTargetPolicy.DEFAULT_DISPLAY_ID)
+        set(value) { prefs.edit().putInt("aux-display-id", value).apply() }
+
+    /** Whether the second sink is announced as an auxiliary display or as the instrument cluster. */
+    var auxDisplayRole: AuxDisplayProfilePolicy.Role
+        get() = AuxDisplayProfilePolicy.roleOrDefault(prefs.getString("aux-display-role", null))
+        set(value) { prefs.edit().putString("aux-display-role", value.name).apply() }
+
+    /** What the auxiliary display opens with: the navigation map, or the turn card. */
+    var auxDisplayContent: Int
+        get() = prefs.getInt("aux-display-content", AuxDisplayProfilePolicy.KEYCODE_NAVIGATION)
+        set(value) { prefs.edit().putInt("aux-display-content", value).apply() }
+
+    // Persisted synchronously (.commit()) so aggressive head-unit task killers cannot drop
+    // onboarding completion when the user tabs out or closes the app right after finishing/skipping.
     var hasAcceptedDisclaimer: Boolean
         get() = prefs.getBoolean("has-accepted-disclaimer", false)
-        set(value) { prefs.edit().putBoolean("has-accepted-disclaimer", value).apply() }
+        @SuppressLint("ApplySharedPref")
+        set(value) { prefs.edit().putBoolean("has-accepted-disclaimer", value).commit() }
 
     var hasCompletedSetupWizard: Boolean
         get() = prefs.getBoolean("has-completed-setup-wizard", false)
-        set(value) { prefs.edit().putBoolean("has-completed-setup-wizard", value).apply() }
+        @SuppressLint("ApplySharedPref")
+        set(value) { prefs.edit().putBoolean("has-completed-setup-wizard", value).commit() }
 
     // Version of the onboarding flow the user has already seen. When this is lower than
     // CURRENT_ONBOARDING_VERSION the wizard is shown again (so upgraders see new steps once).
@@ -1139,7 +1656,8 @@ class Settings(private val context: Context) {
             }
             return prefs.getInt("onboarding-version", 0)
         }
-        set(value) { prefs.edit().putInt("onboarding-version", value).apply() }
+        @SuppressLint("ApplySharedPref")
+        set(value) { prefs.edit().putInt("onboarding-version", value).commit() }
 
     // One-shot: the wizard changed the rendering backend, so on the next projection we ask the user
     // to confirm the picture is visible (a wrong renderer can leave a black screen while audio still
@@ -1169,6 +1687,7 @@ class Settings(private val context: Context) {
         }
         set(value) {
             prefs.edit().putStringSet("connection-modes", value.map { it.key }.toSet()).apply()
+            syncUsbSelectedToDeviceStorage(context, UsbSelectionPolicy.usbSelected(value))
         }
 
     private fun migrateLegacyConnectionModes(): Set<ConnectionMode> = when (primaryConnection) {
@@ -1180,14 +1699,51 @@ class Settings(private val context: Context) {
     }
 
     /** Whether USB-related settings should be shown (empty selection shows everything). */
-    fun showsUsb(): Boolean = connectionModes.isEmpty() || ConnectionMode.USB in connectionModes
+    fun showsUsb(): Boolean = UsbSelectionPolicy.usbSelected(connectionModes)
     /** Whether WiFi/wireless settings should be shown (empty selection shows everything). */
     fun showsWifi(): Boolean = connectionModes.isEmpty() || ConnectionMode.WIFI in connectionModes
     /** The external-GPS choice only applies when a phone is connected; false only for Self-only. */
-    fun showsExternalGps(): Boolean = showsUsb() || showsWifi()
+    fun showsExternalGps(): Boolean = showsAndroidAuto() && (showsUsb() || showsWifi())
 
-    /** Whether Self Mode settings should be shown (empty selection shows everything). */
-    fun showsSelf(): Boolean = connectionModes.isEmpty() || ConnectionMode.SELF in connectionModes
+    /** Whether Self Mode settings should be shown (Android Auto only). */
+    fun showsSelf(): Boolean = showsAndroidAuto() && (connectionModes.isEmpty() || ConnectionMode.SELF in connectionModes)
+
+    /**
+     * Which projection platform(s) the user uses. Drives which settings, wizard steps, and
+     * background listeners are active. Migrated once: existing users with CarPlay already enabled
+     * default to [ProjectionPlatform.BOTH], everyone else to [ProjectionPlatform.ANDROID_AUTO].
+     */
+    enum class ProjectionPlatform(val key: String) {
+        ANDROID_AUTO("android_auto"),
+        CARPLAY("carplay"),
+        BOTH("both");
+
+        val includesAndroidAuto: Boolean get() = this != CARPLAY
+        val includesCarPlay: Boolean get() = this != ANDROID_AUTO
+
+        companion object {
+            fun fromKey(key: String?): ProjectionPlatform? = values().firstOrNull { it.key == key }
+        }
+    }
+
+    var projectionPlatform: ProjectionPlatform
+        get() {
+            val stored = ProjectionPlatform.fromKey(prefs.getString("projection-platform", null))
+            if (stored != null) return stored
+            val migrated = if (carPlayNativeEnabled || carPlayBoxEnabled) {
+                ProjectionPlatform.BOTH
+            } else {
+                ProjectionPlatform.ANDROID_AUTO
+            }
+            projectionPlatform = migrated
+            return migrated
+        }
+        set(value) {
+            prefs.edit().putString("projection-platform", value.key).apply()
+        }
+
+    fun showsAndroidAuto(): Boolean = projectionPlatform.includesAndroidAuto
+    fun showsCarPlay(): Boolean = projectionPlatform.includesCarPlay
 
     var autoConnectLastSession: Boolean
         get() = prefs.getBoolean("auto-connect-last-session", false)
@@ -1238,6 +1794,15 @@ class Settings(private val context: Context) {
         get() = prefs.getBoolean("enable-audio-sink", true)
         set(value) { prefs.edit().putBoolean("enable-audio-sink", value).apply() }
 
+    // Make a session a map screen: keep guidance (and the system sounds Android Auto requires),
+    // drop the media sink so no music is sent, and withhold the hands-free address so Android Auto
+    // keeps telephony disabled and calls stay on the phone. Off leaves service discovery exactly
+    // as it was before this setting existed. See AudioSinkAnnouncementPolicy and
+    // BluetoothAnnouncePolicy for the two halves.
+    var mapsAudioOnly: Boolean
+        get() = prefs.getBoolean("maps-audio-only", false)
+        set(value) { prefs.edit().putBoolean("maps-audio-only", value).apply() }
+
     var staticAudioFocus: Boolean
         get() = prefs.getBoolean("static-audio-focus", false)
         set(value) { prefs.edit().putBoolean("static-audio-focus", value).apply() }
@@ -1270,6 +1835,23 @@ class Settings(private val context: Context) {
         )
         set(value) { prefs.edit().putInt("media-key-routing", value.value).apply() }
 
+    // Whether the hardware volume buttons go to the phone through Android Auto instead of changing
+    // this head unit's own volume. For a phone that keeps its audio (Audio Sink off, or playing to
+    // the car over Bluetooth), where the local volume controls nothing Android Auto plays. Off is
+    // the stored default, so an unset preference keeps the behaviour every existing install has.
+    // Speed-dependent volume sends its steps the same way.
+    var volumeKeysToPhone: Boolean
+        get() = prefs.getBoolean("volume-keys-to-phone", false)
+        set(value) { prefs.edit().putBoolean("volume-keys-to-phone", value).apply() }
+
+    // Speed-dependent volume from this head unit's GPS; see SpeedVolumePolicy. OFF is the stored
+    // zero value, so an unset preference leaves the volume alone.
+    var speedVolumeMode: SpeedVolumePolicy.Mode
+        get() = SpeedVolumePolicy.Mode.fromInt(
+            prefs.getInt("speed-volume-mode", SpeedVolumePolicy.Mode.OFF.value)
+        )
+        set(value) { prefs.edit().putInt("speed-volume-mode", value.value).apply() }
+
     var separateAudioStreams: Boolean
         get() = prefs.getBoolean("separate-audio-streams", false)
         set(value) { prefs.edit().putBoolean("separate-audio-streams", value).apply() }
@@ -1299,9 +1881,38 @@ class Settings(private val context: Context) {
         get() = prefs.getInt("system-audio-stream", AudioManager.STREAM_NOTIFICATION)
         set(value) { prefs.edit().putInt("system-audio-stream", value).apply() }
 
+    // Whether audio plays on the streams above or as car audio usages; see AudioRoutingPolicy. AUTO
+    // is the stored zero value and means streams on anything but an Android Automotive OS car, so an
+    // unset preference keeps the behaviour every existing install has.
+    var audioRouting: AudioRoutingPolicy.Mode
+        get() = AudioRoutingPolicy.Mode.fromInt(
+            prefs.getInt("audio-routing", AudioRoutingPolicy.Mode.AUTO.value)
+        )
+        set(value) { prefs.edit().putInt("audio-routing", value.value).apply() }
+
+    /** True on an Android Automotive OS car: a device that declares FEATURE_AUTOMOTIVE. */
+    val isAutomotiveDevice: Boolean
+        get() = try {
+            context.packageManager.hasSystemFeature(AudioRoutingPolicy.FEATURE_AUTOMOTIVE)
+        } catch (e: Exception) {
+            false
+        }
+
+    /** Whether the saved [audioRouting] means car audio usages on this device. */
+    val usesCarAudioUsages: Boolean
+        get() = AudioRoutingPolicy.usesCarUsages(audioRouting, isAutomotiveDevice, Build.VERSION.SDK_INT)
+
     var micInputSource: Int
         get() = prefs.getInt("mic-input-source", 0) // Default: DEFAULT
         set(value) { prefs.edit().putInt("mic-input-source", value).apply() }
+
+    /**
+     * Preferred microphone input device key (`<type>|<address>|<productName>`) on API 23+,
+     * or empty string for Automatic (System Default). Falls back automatically when offline.
+     */
+    var micPreferredDevice: String
+        get() = prefs.getString("mic-preferred-device", "") ?: ""
+        set(value) { prefs.edit().putString("mic-preferred-device", value).apply() }
 
     // Keep the existing default when this key is absent. Explicit low-latency choices
     // still use the adaptive sink, and saved values are never migrated implicitly.
@@ -1375,6 +1986,11 @@ class Settings(private val context: Context) {
         get() = prefs.getBoolean("auto-start-on-boot", false)
         set(value) { prefs.edit().putBoolean("auto-start-on-boot", value).apply() }
 
+    /** With [autoStartOnBoot], start only the service and leave the screen to the phone connecting. */
+    var autoStartOnBootInBackground: Boolean
+        get() = prefs.getBoolean("auto-start-on-boot-in-background", false)
+        set(value) { prefs.edit().putBoolean("auto-start-on-boot-in-background", value).apply() }
+
     var autoStartOnScreenOn: Boolean
         get() = prefs.getBoolean("auto-start-on-screen-on", false)
         set(value) { prefs.edit().putBoolean("auto-start-on-screen-on", value).apply() }
@@ -1390,6 +2006,28 @@ class Settings(private val context: Context) {
     var listenForUsbDevices: Boolean
         get() = prefs.getBoolean("listen-for-usb-devices", true)
         set(value) { prefs.edit().putBoolean("listen-for-usb-devices", value).apply() }
+
+    /** When true, request USB permission automatically if Android's attach handler did not grant it. */
+    var autoRequestUsbPermission: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_REQUEST_USB_PERMISSION, true)
+        set(value) { prefs.edit().putBoolean(KEY_AUTO_REQUEST_USB_PERMISSION, value).apply() }
+
+    /** When true, the home screen presents USB connections as wireless (for USB wireless dongles). */
+    var usbWirelessDongle: Boolean
+        get() = prefs.getBoolean(KEY_USB_WIRELESS_DONGLE, false)
+        set(value) { prefs.edit().putBoolean(KEY_USB_WIRELESS_DONGLE, value).apply() }
+
+    /** "Connect when plugged in": whether a plug-in switches the phone. Off, the plug-in opens the app. */
+    var usbConnectOnPlugIn: Boolean
+        get() = prefs.getBoolean(KEY_USB_CONNECT_ON_PLUG_IN, UsbPlugInPolicy.DEFAULT_CONNECT_ON_PLUG_IN)
+        set(value) { prefs.edit().putBoolean(KEY_USB_CONNECT_ON_PLUG_IN, value).apply() }
+
+    /** [autoStartOnUsb] as the automatic USB paths read it; the stored value and its mirror stay raw. */
+    val effectiveAutoStartOnUsb: Boolean
+        get() = UsbAutoStartPolicy.effective(autoStartOnUsb, usbConnectOnPlugIn, listenForUsbDevices)
+
+    val effectiveConnectOnPlugIn: Boolean
+        get() = UsbPlugInPolicy.connectsOnPlugIn(usbConnectOnPlugIn, listenForUsbDevices)
 
     var usbBlacklist: Set<String>
         @Synchronized get() = prefs.getStringSet(KEY_USB_BLACKLIST, null)?.toSet() ?: emptySet()
@@ -1502,38 +2140,6 @@ class Settings(private val context: Context) {
         }
 
     /**
-     * Devices the Native AA wake poke connects to, to make Android Auto start on the phone.
-     *
-     * Its own setting since the auto-start list was both this and the trigger for
-     * `AutoStartReceiver`, and the handshake wrote a completed peer back into it - so clearing
-     * auto-start undid itself on the next poke cycle. Seeded from the auto-start list once, so a
-     * unit that has been poking a phone keeps poking it. Read after unlock only, so no mirror.
-     */
-    var nativePokeBtMacs: Set<String>
-        get() {
-            var macs = prefs.getStringSet("native-poke-bt-macs", null)
-            if (macs == null) {
-                macs = autoStartBluetoothDeviceMacs
-                prefs.edit().putStringSet("native-poke-bt-macs", macs).apply()
-            }
-            return macs
-        }
-        set(value) {
-            prefs.edit().putStringSet("native-poke-bt-macs", value).apply()
-        }
-
-    /**
-     * Whether an empty [nativePokeBtMacs] pokes every paired device instead of nothing.
-     *
-     * What the empty list used to do implicitly, kept as the default because the poke is the only
-     * thing that starts Android Auto on some units and a unit with nothing chosen yet must still
-     * connect. Turning it off is how a user says "this phone only".
-     */
-    var nativePokeAllPairedDevices: Boolean
-        get() = prefs.getBoolean("native-poke-all-paired", true)
-        set(value) { prefs.edit().putBoolean("native-poke-all-paired", value).apply() }
-
-    /**
      * Devices whose Bluetooth link going away ends a session. Deliberately not the auto-start list,
      * which doubles as the wake-poke targets. Read after unlock only, so no device-protected mirror.
      */
@@ -1545,6 +2151,20 @@ class Settings(private val context: Context) {
     var autoDisconnectBtDelaySeconds: Int
         get() = prefs.getInt("auto-disconnect-bt-delay-seconds", 5)
         set(value) { prefs.edit().putInt("auto-disconnect-bt-delay-seconds", value).apply() }
+
+    /** Ends the session when external power is lost; see ExternalPowerDisconnectPolicy. */
+    var externalPowerDisconnect: Boolean
+        get() = prefs.getBoolean("external-power-disconnect", false)
+        set(value) { prefs.edit().putBoolean("external-power-disconnect", value).apply() }
+
+    var externalPowerDisconnectDelaySeconds: Int
+        get() = prefs.getInt("external-power-disconnect-delay-seconds", ExternalPowerDisconnectPolicy.DEFAULT_DELAY_SECONDS)
+        set(value) { prefs.edit().putInt("external-power-disconnect-delay-seconds", value).apply() }
+
+    /** Also turns the screen off after the disconnect; needs the force-lock device admin grant. */
+    var externalPowerScreenOff: Boolean
+        get() = prefs.getBoolean("external-power-screen-off", false)
+        set(value) { prefs.edit().putBoolean("external-power-screen-off", value).apply() }
 
     var appLanguage: String
         get() = prefs.getString("app-language", "")!!
@@ -1687,6 +2307,8 @@ class Settings(private val context: Context) {
             syncAutoStartOnBootToDeviceStorage(context, false)
             syncAutoStartOnScreenOnToDeviceStorage(context, false)
             syncAutoStartOnUsbToDeviceStorage(context, false)
+            syncUsbConnectOnPlugInToDeviceStorage(context, UsbPlugInPolicy.DEFAULT_CONNECT_ON_PLUG_IN)
+            syncUsbSelectedToDeviceStorage(context, true)
             syncAutoStartOnWifiToDeviceStorage(context, false)
             syncListenForUsbDevicesToDeviceStorage(context, true)
             syncAutoStartBtMacToDeviceStorage(context, "")
@@ -1768,7 +2390,8 @@ class Settings(private val context: Context) {
         SCREEN_BRIGHTNESS(5),
         CAR_SIGNAL(6),
         LOCATION(7),
-        SYSTEM(8);
+        SYSTEM(8),
+        SYSTEM_SIGNAL(9);
 
         companion object {
             private val map = NightMode.values().associateBy(NightMode::value)
@@ -1857,7 +2480,7 @@ class Settings(private val context: Context) {
             prefs.edit().putBoolean("show-fps-counter", value).apply()
         }
 
-    // Which top corner the performance overlay sits in, for a panel whose OEM bar covers the other.
+    // A top corner or a custom place for the performance overlay, for a panel whose OEM bar covers part of it.
     var overlayPosition: OverlayPosition
         get() {
             val value = prefs.getInt("overlay-position", 0)
@@ -1866,6 +2489,18 @@ class Settings(private val context: Context) {
         set(value) {
             prefs.edit().putInt("overlay-position", value.value).apply()
         }
+
+    // Used by OverlayPosition.CUSTOM only: the share of the free room left of and above the box.
+    var overlayXPercent: Int
+        get() = prefs.getInt("overlay-x-percent", 0).coerceIn(0, 100)
+        set(value) { prefs.edit().putInt("overlay-x-percent", value.coerceIn(0, 100)).apply() }
+
+    var overlayYPercent: Int
+        get() = prefs.getInt("overlay-y-percent", 0).coerceIn(0, 100)
+        set(value) { prefs.edit().putInt("overlay-y-percent", value.coerceIn(0, 100)).apply() }
+
+    val hasOverlayXPercent: Boolean
+        get() = prefs.contains("overlay-x-percent")
 
     // One bit per overlay line; the default keeps all four.
     var overlayFields: Set<PerformanceOverlayField>
@@ -1876,8 +2511,30 @@ class Settings(private val context: Context) {
             prefs.edit().putInt("overlay-fields", PerformanceOverlayPolicy.toBits(value)).apply()
         }
 
+    // Field names joined by commas, written only when changed (ADR 0001).
+    var overlayOrder: List<PerformanceOverlayField>
+        get() = PerformanceOverlayPolicy.normalizeOrder(prefs.getString("overlay-order", null))
+        set(value) {
+            prefs.edit().putString("overlay-order", value.joinToString(",") { it.name }).apply()
+        }
+
     companion object {
         const val PREFS_NAME = "settings"
+
+        const val KEY_BINDINGS = "key-bindings"
+
+        /** Several instances share one prefs file, so the learned phones' seed locks here. */
+        private val LEARNED_SEED_LOCK = Any()
+
+        private val GESTURE_KEYS = listOf(
+            "left-two-finger-gesture", "right-two-finger-gesture", "long-press-two-finger-gesture",
+            "left-tap-two-finger-gesture", "right-tap-two-finger-gesture", "down-two-finger-gesture",
+        ) + GestureSlot.values().map { it.key } + listOf(
+            "gesture-edge-zone",
+            "dim-opacity-percent", "night-overlay-text-size",
+            "night-overlay-show-clock", "night-overlay-show-navigation", "night-overlay-show-track",
+            "night-overlay-background"
+        )
 
         const val CONNECTION_TYPE_WIFI = "wifi"
         const val CONNECTION_TYPE_USB = "usb"
@@ -1890,6 +2547,8 @@ class Settings(private val context: Context) {
         /** SharedPreferences key; also used by [com.andrerinas.openheadunit.aap.AapService] for change listener. */
         const val KEY_LOG_LEVEL = "log-level"
         const val KEY_ALLOW_EXTERNAL_CONFIGURATION = "allow-external-configuration"
+        const val KEY_NAVIGATION_UPDATE_SHARE_PACKAGES = "navigation-update-share-packages"
+        const val KEY_CARPLAY_NETWORK_PASSWORD = "carplay-network-password"
         const val KEY_LOG_SOURCE = "log-source"
         const val KEY_LOG_LOCATION = "log-location"
         /** Persist whether log capture should be active across restarts. */
@@ -1992,6 +2651,26 @@ class Settings(private val context: Context) {
                 context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             }
 
+        private const val KEY_PHONE_ON_GROUP_MARK = "phone-on-wifi-direct-group"
+
+        /** See [com.andrerinas.openheadunit.app.FrameworkRestartWatch]. */
+        fun getPhoneOnGroupMark(context: Context): String? = try {
+            bootPrefs(context).getString(KEY_PHONE_ON_GROUP_MARK, null)
+        } catch (e: Exception) {
+            AppLog.d("Settings: Could not read the WiFi Direct group mark: ${e.message}")
+            null
+        }
+
+        /** Committed, not applied: the system can die half a second after the phone gets the group. */
+        @android.annotation.SuppressLint("ApplySharedPref")
+        fun setPhoneOnGroupMark(context: Context, mark: String?) {
+            try {
+                bootPrefs(context).edit().putString(KEY_PHONE_ON_GROUP_MARK, mark).commit()
+            } catch (e: Exception) {
+                AppLog.d("Settings: Could not store the WiFi Direct group mark: ${e.message}")
+            }
+        }
+
         /** Consecutive boot-started runs that did not last. See `aap/BootLoopPolicy`. */
         fun getBootLoopStrikes(context: Context): Int = try {
             bootPrefs(context).getInt(KEY_BOOT_LOOP_STRIKES, 0)
@@ -2068,6 +2747,8 @@ class Settings(private val context: Context) {
         private const val KEY_AUTO_START_ON_USB = "auto-start-on-usb"
         const val KEY_SCREEN_ORIENTATION = "screen-orientation"
         private const val KEY_LISTEN_FOR_USB_DEVICES = "listen-for-usb-devices"
+        private const val KEY_AUTO_REQUEST_USB_PERMISSION = "auto-request-usb-permission"
+        private const val KEY_USB_WIRELESS_DONGLE = "usb-wireless-dongle"
         private const val KEY_AUTO_START_BT_MAC = "auto-start-bt-mac"
         private const val KEY_AUTO_START_BT_MACS = "auto-start-bt-macs"
 
@@ -2092,6 +2773,52 @@ class Settings(private val context: Context) {
                 deviceContext.getSharedPreferences(DEVICE_PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putBoolean(KEY_AUTO_START_ON_USB, enabled)
+                    .apply()
+            }
+        }
+
+        private const val KEY_USB_CONNECT_ON_PLUG_IN = "usb-connect-on-plug-in"
+
+        /** Reads usb-connect-on-plug-in like [isAutoStartOnUsbEnabled]; safe during locked boot. */
+        fun isUsbConnectOnPlugInEnabled(context: Context): Boolean {
+            val prefs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val deviceContext = context.createDeviceProtectedStorageContext()
+                deviceContext.getSharedPreferences(DEVICE_PREFS_NAME, Context.MODE_PRIVATE)
+            } else {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            }
+            return prefs.getBoolean(KEY_USB_CONNECT_ON_PLUG_IN, UsbPlugInPolicy.DEFAULT_CONNECT_ON_PLUG_IN)
+        }
+
+        fun syncUsbConnectOnPlugInToDeviceStorage(context: Context, enabled: Boolean) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val deviceContext = context.createDeviceProtectedStorageContext()
+                deviceContext.getSharedPreferences(DEVICE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_USB_CONNECT_ON_PLUG_IN, enabled)
+                    .apply()
+            }
+        }
+
+        private const val KEY_USB_SELECTED = "usb-selected"
+
+        /** Reads whether USB is a chosen connection type; safe during locked boot. */
+        fun isUsbSelected(context: Context): Boolean {
+            val prefs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val deviceContext = context.createDeviceProtectedStorageContext()
+                deviceContext.getSharedPreferences(DEVICE_PREFS_NAME, Context.MODE_PRIVATE)
+            } else {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            }
+            return prefs.getBoolean(KEY_USB_SELECTED, true)
+        }
+
+        fun syncUsbSelectedToDeviceStorage(context: Context, selected: Boolean) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val deviceContext = context.createDeviceProtectedStorageContext()
+                deviceContext.getSharedPreferences(DEVICE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_USB_SELECTED, selected)
                     .apply()
             }
         }
@@ -2257,7 +2984,8 @@ class Settings(private val context: Context) {
 
     enum class OverlayPosition(val value: Int) {
         LEFT(0),
-        RIGHT(1);
+        RIGHT(1),
+        CUSTOM(2);
 
         companion object {
             private val map = values().associateBy(OverlayPosition::value)
@@ -2291,6 +3019,66 @@ class Settings(private val context: Context) {
         }
     }
 
+    enum class GestureAction(val value: Int) {
+        DISABLED(0),
+        EXIT_DIALOG(1),
+        TOGGLE_FULLSCREEN(2),
+        NIGHT_OVERLAY(3),
+        DIM_SCREEN(4);
+
+        companion object {
+            private val map = values().associateBy(GestureAction::value)
+            fun fromInt(value: Int) = map[value]
+        }
+    }
+
+    /** The six two-finger gestures, with where each one's action is stored. */
+    enum class GestureSlot(val id: String, val key: String, val legacyKey: String, val legacyDefault: GestureAction) {
+        LEFT("left", "gesture-action-left", "left-two-finger-gesture", GestureAction.EXIT_DIALOG),
+        RIGHT("right", "gesture-action-right", "right-two-finger-gesture", GestureAction.TOGGLE_FULLSCREEN),
+        DOWN("down", "gesture-action-down", "down-two-finger-gesture", GestureAction.DISABLED),
+        LEFT_TAP("leftTap", "gesture-action-left-tap", "left-tap-two-finger-gesture", GestureAction.DIM_SCREEN),
+        RIGHT_TAP("rightTap", "gesture-action-right-tap", "right-tap-two-finger-gesture", GestureAction.NIGHT_OVERLAY),
+        LONG_PRESS("longPress", "gesture-action-long-press", "long-press-two-finger-gesture", GestureAction.DISABLED);
+
+        companion object {
+            fun fromId(id: String): GestureSlot? = values().firstOrNull { it.id == id }
+        }
+    }
+
+    /** Width of the zone at each side where a two-finger gesture may start. */
+    enum class GestureEdgeZone(val value: Int, val dp: Float) {
+        NARROW(0, 48f),
+        NORMAL(1, 64f),
+        WIDE(2, 96f);
+
+        companion object {
+            private val map = values().associateBy(GestureEdgeZone::value)
+            fun fromInt(value: Int) = map[value]
+        }
+    }
+
+    enum class NightOverlayTextSize(val value: Int) {
+        SMALL(0),
+        NORMAL(1),
+        LARGE(2);
+
+        companion object {
+            private val map = values().associateBy(NightOverlayTextSize::value)
+            fun fromInt(value: Int) = map[value]
+        }
+    }
+
+    enum class NightOverlayBackground(val value: Int) {
+        BLACK(0),
+        DARK_GRAY(1);
+
+        companion object {
+            private val map = values().associateBy(NightOverlayBackground::value)
+            fun fromInt(value: Int) = map[value]
+        }
+    }
+
     enum class AppTheme(val value: Int) {
         AUTOMATIC(0),
         CLEAR(1),
@@ -2301,7 +3089,8 @@ class Settings(private val context: Context) {
         LIGHT_SENSOR(6),
         SCREEN_BRIGHTNESS(7),
         CAR_SIGNAL(8),
-        LOCATION(9);
+        LOCATION(9),
+        SYSTEM_SIGNAL(10);
 
         companion object {
             private val map = values().associateBy(AppTheme::value)
@@ -2345,6 +3134,35 @@ class Settings(private val context: Context) {
         get() = prefs.getBoolean("use-gradient-background", false)
         set(value) { prefs.edit().putBoolean("use-gradient-background", value).apply() }
 
+    /**
+     * Own solid color for the system bars (status and navigation) as opaque ARGB, 0 is not set:
+     * the one color of the single mode, and the light theme's color of the per-theme mode.
+     */
+    var systemBarColor: Int
+        get() = prefs.getInt("system-bar-color", 0)
+        set(value) { prefs.edit().putInt("system-bar-color", value).apply() }
+
+    private val systemBarColorNightOrNull: Int?
+        get() = if (prefs.contains("system-bar-color-night")) prefs.getInt("system-bar-color-night", 0) else null
+
+    /** The dark theme's color of the per-theme mode. Follows [systemBarColor] until it has been set once. */
+    var systemBarColorNight: Int
+        get() = systemBarColorNightOrNull ?: systemBarColor
+        set(value) { prefs.edit().putInt("system-bar-color-night", value).apply() }
+
+    /** How the system bar color is chosen; see [SystemBarColorPolicy]. */
+    var systemBarColorMode: SystemBarColorPolicy.Mode
+        get() = SystemBarColorPolicy.mode(
+            if (prefs.contains("system-bar-color-mode")) prefs.getInt("system-bar-color-mode", 0) else null,
+            systemBarColor,
+            systemBarColorNightOrNull != null
+        )
+        set(value) { prefs.edit().putInt("system-bar-color-mode", value.value).apply() }
+
+    /** The own system bar color to paint for the theme that is showing, 0 when there is none. */
+    fun systemBarColorFor(isNight: Boolean): Int =
+        SystemBarColorPolicy.resolve(systemBarColorMode, isNight, systemBarColor, systemBarColorNightOrNull)
+
     var aaMonochromeEnabled: Boolean
         get() = prefs.getBoolean("aa-monochrome-enabled", false)
         set(value) { prefs.edit().putBoolean("aa-monochrome-enabled", value).apply() }
@@ -2381,6 +3199,21 @@ class Settings(private val context: Context) {
         get() = prefs.getBoolean("auto-enable-hotspot", false)
         set(value) { prefs.edit().putBoolean("auto-enable-hotspot", value).apply() }
 
+    /** Native Hotspot transport: true keeps the system hotspot where the local-only one would run. */
+    var useSystemHotspot: Boolean
+        get() = prefs.getBoolean("use-system-hotspot", false)
+        set(value) { prefs.edit().putBoolean("use-system-hotspot", value).apply() }
+
+    /** Headunit Server (Auto) only; see [HeadunitServerNetwork]. */
+    var headunitServerNetwork: HeadunitServerNetwork
+        get() = HeadunitServerNetwork.byIdOrDefault(prefs.getInt("headunit-server-network", -1), autoEnableHotspot)
+        set(value) { prefs.edit().putInt("headunit-server-network", value.id).apply() }
+
+    /** On the phone's hotspot: scan for it by itself while the home is on screen and no WiFi is joined. */
+    var headunitServerAutoWifiScan: Boolean
+        get() = prefs.getBoolean("headunit-server-auto-wifi-scan", false)
+        set(value) { prefs.edit().putBoolean("headunit-server-auto-wifi-scan", value).apply() }
+
     var waitForWifiBeforeWifiDirect: Boolean
         get() = prefs.getBoolean("wait-for-wifi-before-wifi-direct", false)
         set(value) { prefs.edit().putBoolean("wait-for-wifi-before-wifi-direct", value).apply() }
@@ -2408,7 +3241,11 @@ class Settings(private val context: Context) {
     // means something different in every one of its five values. A wireless mode that reuses
     // another mode's selector is how the two call sites of the old usesWifiDirect() drifted apart.
     var nativeApStrategy: NativeStrategy
-        get() = NativeStrategy.byIdOrDefault(prefs.getInt("native-ap-transport", -1))
+        get() = if (prefs.contains("native-ap-transport")) {
+            NativeStrategy.byIdOrDefault(prefs.getInt("native-ap-transport", -1))
+        } else {
+            LocalHotspotPolicy.defaultTransport(Build.BOARD, Build.VERSION.SDK_INT)
+        }
         set(value) = prefs.edit().putInt("native-ap-transport", value.id).apply()
 
     var nativeDriverSelectionMode: NativeDriverSelectionPolicy.Mode
@@ -2421,13 +3258,44 @@ class Settings(private val context: Context) {
         get() = prefs.getInt("native-driver-selection-timeout", NativeDriverSelectionPolicy.DEFAULT_TIMEOUT_SEC)
         set(value) = prefs.edit().putInt("native-driver-selection-timeout", NativeDriverSelectionPolicy.sanitizeTimeout(value)).apply()
 
-    var nativePreferredDeviceMac: String
-        get() = prefs.getString("native-preferred-device-mac", "") ?: ""
-        set(value) = prefs.edit().putString("native-preferred-device-mac", value).apply()
-
     var lastConnectedNativeMac: String
         get() = prefs.getString("last-connected-native-mac", "") ?: ""
-        set(value) = prefs.edit().putString("last-connected-native-mac", value).apply()
+        set(value) = synchronized(LEARNED_SEED_LOCK) {
+            // Fix the learned phones' seed from the old value first: this write comes at type 3, before SSL.
+            learnedPhonesSeeded()
+            prefs.edit().putString("last-connected-native-mac", value).apply()
+        }
+
+    /** Phones that formed a wireless session, most recent first. Widens the wake list, never narrows it. */
+    var nativeLearnedPhones: List<String>
+        get() = learnedPhonesSeeded()
+        set(value) = synchronized(LEARNED_SEED_LOCK) {
+            prefs.edit().putString("native-learned-phones", WakePlanPolicy.formatMacs(value)).apply()
+        }
+
+    /** Stores the seed at the first read, also when it is empty, so a later type-3 write cannot become it. */
+    private fun learnedPhonesSeeded(): List<String> = synchronized(LEARNED_SEED_LOCK) {
+        val stored = prefs.getString("native-learned-phones", null)
+        val phones = WakePlanPolicy.seedLearned(stored, prefs.getString("last-connected-native-mac", "") ?: "")
+        if (stored == null) {
+            prefs.edit().putString("native-learned-phones", WakePlanPolicy.formatMacs(phones)).apply()
+        }
+        phones
+    }
+
+    /** The user's ordered list of phones to wake and pick first. Empty means every paired phone. */
+    var nativePhonesList: List<String>
+        get() = WakePlanPolicy.parseMacs(prefs.getString("native-phones", null))
+        set(value) = prefs.edit().putString("native-phones", WakePlanPolicy.formatMacs(value)).apply()
+
+    /** Whether the wake plan holds only the listed phones; no effect while the list is empty. */
+    var nativeOnlyListedPhones: Boolean
+        get() = prefs.getBoolean("native-phones-only", false)
+        set(value) { prefs.edit().putBoolean("native-phones-only", value).apply() }
+
+    /** Phones known to have worked: the learned ones, and the last connected one. */
+    val nativeProvenPhones: List<String>
+        get() = nativeLearnedPhones + WakePlanPolicy.parseMacs(lastConnectedNativeMac)
 
     /**
      * The last phone that finished a handshake through an external Bluetooth module. Kept apart
@@ -2487,6 +3355,11 @@ class Settings(private val context: Context) {
         get() = prefs.getLong("connection-issue-p2p-stuck", 0L)
         set(value) = prefs.edit().putLong("connection-issue-p2p-stuck", value).apply()
 
+    /** Android on this unit restarted while a phone was on our WiFi Direct group. */
+    var connectionIssueWifiDirectRestartsUnitAtEpochMs: Long
+        get() = prefs.getLong("connection-issue-p2p-restarts-unit", 0L)
+        set(value) = prefs.edit().putLong("connection-issue-p2p-restarts-unit", value).apply()
+
     /** This unit's WiFi was off and this Android would not let the app switch it on. */
     var connectionIssueWifiRadioOffAtEpochMs: Long
         get() = prefs.getLong("connection-issue-wifi-radio-off", 0L)
@@ -2506,6 +3379,19 @@ class Settings(private val context: Context) {
         get() = prefs.getLong("connection-issue-headunit-server-deaf", 0L)
         set(value) = prefs.edit().putLong("connection-issue-headunit-server-deaf", value).apply()
 
+    var connectionIssueAaProjectionRoleAtEpochMs: Long
+        get() = prefs.getLong("connection-issue-aa-projection-role", 0L)
+        set(value) = prefs.edit().putLong("connection-issue-aa-projection-role", value).apply()
+
+    /** Keyed to the Android Auto install and API level, so an update or upgrade forgets it. */
+    var selfModeFormedAaUpdateTime: Long
+        get() = prefs.getLong("self-mode-formed-aa-update-time", 0L)
+        set(value) = prefs.edit().putLong("self-mode-formed-aa-update-time", value).apply()
+
+    var selfModeFormedSdk: Int
+        get() = prefs.getInt("self-mode-formed-sdk", 0)
+        set(value) = prefs.edit().putInt("self-mode-formed-sdk", value).apply()
+
     /** Another device held this unit's hands-free link, so the woken phone could not have it. */
     var connectionIssueHandsFreeHeldAtEpochMs: Long
         get() = prefs.getLong("connection-issue-hands-free-held", 0L)
@@ -2516,6 +3402,11 @@ class Settings(private val context: Context) {
         get() = prefs.getLong("connection-issue-hands-free-record-refused", 0L)
         set(value) = prefs.edit().putLong("connection-issue-hands-free-record-refused", value).apply()
 
+    /** The phone took this unit's hands-free connection and dropped it: no audio-device place left. */
+    var connectionIssuePhoneRefusedHandsFreeAtEpochMs: Long
+        get() = prefs.getLong("connection-issue-phone-refused-hands-free", 0L)
+        set(value) = prefs.edit().putLong("connection-issue-phone-refused-hands-free", value).apply()
+
     /** The phone kept dialling a TCP endpoint this unit no longer honours. */
     var connectionIssueStaleEndpointAtEpochMs: Long
         get() = prefs.getLong("connection-issue-stale-endpoint", 0L)
@@ -2525,6 +3416,10 @@ class Settings(private val context: Context) {
     var connectionIssueHomeWifiRejoinedAtEpochMs: Long
         get() = prefs.getLong("connection-issue-home-wifi-rejoined", 0L)
         set(value) = prefs.edit().putLong("connection-issue-home-wifi-rejoined", value).apply()
+
+    var connectionIssueLocalHotspotAtEpochMs: Long
+        get() = prefs.getLong("connection-issue-local-hotspot-at", 0L)
+        set(value) = prefs.edit().putLong("connection-issue-local-hotspot-at", value).apply()
 
     var connectionIssueStaleUsbAccessoryAtEpochMs: Long
         get() = prefs.getLong("connection-issue-stale-usb-accessory", 0L)
@@ -2589,6 +3484,12 @@ class Settings(private val context: Context) {
         get() = prefs.getBoolean("hotspot-teardown-proven-unsafe", false)
         set(value) = prefs.edit().putBoolean("hotspot-teardown-proven-unsafe", value).apply()
 
+    // Set once the radio ran above 4 GHz on any network. Some units deny a 5 GHz band they have, and
+    // the hotspot's own band cannot be read. A property of the hardware, so it is never exported.
+    var radioSeenAbove24Ghz: Boolean
+        get() = prefs.getBoolean("radio-seen-above-24ghz", false)
+        set(value) = prefs.edit().putBoolean("radio-seen-above-24ghz", value).apply()
+
     var useLibusb: Boolean
         get() = prefs.getBoolean("use-libusb", false)
         set(value) = prefs.edit().putBoolean("use-libusb", value).apply()
@@ -2628,6 +3529,11 @@ class Settings(private val context: Context) {
         get() = prefs.getInt("native-aa-radio-cycle-verdict", 0)
         set(value) = prefs.edit().putInt("native-aa-radio-cycle-verdict", value).apply()
 
+    // Wall clock of the last radio cycle, for the session start line only.
+    var nativeAaLastRadioCycleAtMs: Long
+        get() = prefs.getLong("native-aa-last-radio-cycle-at-ms", 0L)
+        set(value) = prefs.edit().putLong("native-aa-last-radio-cycle-at-ms", value).apply()
+
     // Run the Native AA Bluetooth route on a unit ExternalBtPolicy has flagged, instead of refusing
     // to start it. The detection marks a class of hardware rather than measuring the unit in front
     // of us, so it must not be the one refusal a user cannot argue with.
@@ -2637,6 +3543,12 @@ class Settings(private val context: Context) {
     var nativeAaIgnoreExternalBt: Boolean
         get() = prefs.getBoolean("native-aa-ignore-external-bt", false)
         set(value) = prefs.edit().putBoolean("native-aa-ignore-external-bt", value).apply()
+
+    // Opt-in for dual-radio units whose Android data-service radio starts disabled. This only
+    // enables the selected Android adapter; it does not select an external-module transport.
+    var nativeAaEnableBluetooth: Boolean
+        get() = prefs.getBoolean("native-aa-enable-bluetooth", false)
+        set(value) = prefs.edit().putBoolean("native-aa-enable-bluetooth", value).apply()
 
     var autoKillOemApps: Boolean
         get() = prefs.getBoolean("auto-kill-oem-apps", false)
@@ -2655,5 +3567,17 @@ class Settings(private val context: Context) {
     var externalBtBlinkTransport: Boolean
         get() = prefs.getBoolean("external-bt-blink-transport", false)
         set(value) = prefs.edit().putBoolean("external-bt-blink-transport", value).apply()
+
+    // Carry the Native AA handshake over the ZJ daemon's Unix socket. Off by default: the app also
+    // takes this route unasked when the socket accepts a connect.
+    var externalBtZjSocketTransport: Boolean
+        get() = prefs.getBoolean("external-bt-zj-socket-transport", false)
+        set(value) = prefs.edit().putBoolean("external-bt-zj-socket-transport", value).apply()
+
+    // Carry the Native AA handshake over Suding's sdsdk816 stack (/dev/rf_serial + /dev/socket/goc_rfcom).
+    // Off by default: the app also takes this route automatically when /dev/socket/goc_rfcom accepts a connect.
+    var externalBtSudingTransport: Boolean
+        get() = prefs.getBoolean("external-bt-suding-transport", false)
+        set(value) = prefs.edit().putBoolean("external-bt-suding-transport", value).apply()
 
 }

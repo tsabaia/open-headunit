@@ -1,6 +1,7 @@
 package selflaunch
 
 import com.andrerinas.openheadunit.connection.bluetooth.xyauto.XyAutoMediaSession
+import com.andrerinas.openheadunit.utils.CarLink
 
 import com.andrerinas.openheadunit.connection.wifi.scan.WifiScanControl
 import com.andrerinas.openheadunit.connection.wifi.modes.WifiLauncherNative
@@ -65,6 +66,8 @@ class CommManager {
         videoFocus.add(event)
     }
     enum class DisconnectReason { CONNECTION_ENDED, SETTINGS_RESTART, PROJECTION_UNRAISED }
+    // END_CAUSE
+    class ProjectionConnection { enum class Type { USB, WIFI } }
     sealed class ConnectionState {
         // STATE
         object Connecting : ConnectionState()
@@ -72,7 +75,7 @@ class CommManager {
         object StartingTransport : ConnectionState()
         object HandshakeComplete : ConnectionState()
         object TransportStarted : ConnectionState()
-        data class Error(val message: String) : ConnectionState()
+        class Error(val message: String) : ConnectionState() { override fun toString() = "Error(message=$message)" }
     }
     private val transportLifecycleLock = Any()
     private var settingsUsbRestartInFlight: ConnectionState.Disconnected? = null
@@ -105,6 +108,7 @@ class SelfLauncherManager(private val service: Service, private val wifiLauncher
     private var settingsLaunchOwner: CommManager.ConnectionState.Disconnected? = null
     private var retiredSettingsTerminal: CommManager.ConnectionState.Disconnected? = null
     private var selfModeVpnWatchdog: Job? = null
+    private fun logAaCdmReads(service: Service) {}
     private fun installedPath(service: Service) = if (service.modern) SelfLaunchPath.HEADUNIT_SERVER else SelfLaunchPath.LEGACY
     private val VPN_TIMEOUT_MS = 120_000L
     // ADOPT_VPN
@@ -206,6 +210,10 @@ object SessionStateIntent {
     const val REASON_SETTINGS_RESTART = 4; const val REASON_USER_EXIT = 1; const val REASON_LINK_LOST = 2; const val REASON_PHONE_LEFT = 3
 }
 object StationStandDown { fun onSessionLive(service: Any, held: Long?) {} }
+object Esp32RelaySession { fun shouldNotifyProjection(service: Any) = false; fun notifyProjection(up: Boolean) {} }
+object ToastUtils { fun showToast(context: Any, text: String, length: Int) {} }
+object Toast { const val LENGTH_LONG = 1 }
+object R { object string { const val failed_aa_not_installed = 1 } }
 object SystemClock { fun elapsedRealtime() = 0L }
 class Service(private var hasEverConnected: Boolean = true, val commManager: CommManager = CommManager()) : AutoCloseable {
     private class ReconnectTimer { fun onStateChanged() {} }
@@ -222,6 +230,7 @@ class Service(private var hasEverConnected: Boolean = true, val commManager: Com
     private var unprojectedEndsInARow = 0
     private var sessionEndedByHand = false
     private val packageName = "fixture"
+    fun getString(id: Int) = "fixture"
     private val ACTION_REQUEST_NIGHT_MODE_UPDATE = "night"
     var isDestroying = false
     var connectedCallbacks = 0
@@ -233,13 +242,20 @@ class Service(private var hasEverConnected: Boolean = true, val commManager: Com
     }
     private fun emitSessionState(state: Int, reason: Int = 0) {}
     private fun quiesceWirelessForWiredSession() {}
+    private fun quiesceCarPlayForAaConnect() {}
+    private fun clearConnectionStagePeerName() {}
+    // Records each call the production observer makes; the hold's own rules are unit-tested.
+    class HoldStub { val calls = mutableListOf<String>(); fun begin(peer: String?) { calls.add("begin") }; fun end(reason: String, afterSsl: Boolean?) { calls.add("end:$afterSsl") } }
+    val handsFreeHold = HoldStub()
+    private fun beginHandsFreeHold() { handsFreeHold.begin(null) }
+    private fun endHandsFreeHold(reason: String, disconnectReachedSsl: Boolean? = null) { handsFreeHold.end(reason, disconnectReachedSsl) }
     private fun wifiLockHeldForMs(): Long? = null
     private fun cancelProjectionRaiseDeadline() {}
-    private fun armProjectionRaiseDeadline(value: Any) {}
-    private fun launchAapProjectionActivity() = Unit
+    private fun raiseProjectionOrRunScreenless() {}
     private fun sendBroadcast(intent: Intent) {}
     // XYAUTO
     private fun maybeAutoResumePlaybackOnReconnect() {}
+    private fun syncCarMode(state: CommManager.ConnectionState) {}
     // SELF_END_POLICY
     // OBSERVER
     val network = ConnectivityManager()
@@ -255,6 +271,7 @@ class Service(private var hasEverConnected: Boolean = true, val commManager: Com
     fun deliverVpn() { vpnCommands.toList().forEach { vpnRequests.runIfCurrent(it) { tunnel = true } }; vpnCommands.clear() }
     private fun safeMediaSessionCall(action: (FixtureMedia) -> Unit) { action(FixtureMedia()) }
     private fun updateMediaSessionState(connected: Boolean) {}
+    private fun applyKeyLearnState() {}
     fun deliverHomeCommand() {
         val intent = homeCommands.removeAt(0)
         when (intent.action) {
@@ -306,6 +323,14 @@ class Service(private var hasEverConnected: Boolean = true, val commManager: Com
 }
 
 fun main() {
+    Service().use { s ->
+        s.startObserver()
+        val calls = s.handsFreeHold.calls
+        s.commManager.connectionState.value = CommManager.ConnectionState.Connecting; s.main.drain()
+        s.commManager.connectionState.value = CommManager.ConnectionState.HandshakeComplete; s.main.drain()
+        s.commManager.connectionState.value = CommManager.ConnectionState.Disconnected(); s.main.drain()
+        check(calls == listOf("end:null", "begin", "end:false")) { "hold calls on Connecting, SSL, Disconnected: $calls" }
+    }
     Service().use { s ->
         Main(s).requestSelf(); s.deliverHomeCommand(); s.main.drain()
         val originalJob = s.manager.currentLaunch()

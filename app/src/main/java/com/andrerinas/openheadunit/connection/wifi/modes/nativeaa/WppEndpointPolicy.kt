@@ -31,6 +31,9 @@ sealed class WppEndpointDecision {
  * Withholding is not a cure, only a way of not causing it. An endpoint the phone was given earlier
  * survives for the life of its Android Auto process and is dialled in preference to Bluetooth, so
  * every refusal says how to clear one.
+ *
+ * The channel does not gate the endpoint: the phone stores the endpoint before it checks channels,
+ * and `NO_SUPPORTED_WIFI_CHANNELS(-8)` is its normal answer to a 2.4 GHz or empty list.
  */
 object WppEndpointPolicy {
 

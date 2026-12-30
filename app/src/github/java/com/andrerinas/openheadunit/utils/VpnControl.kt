@@ -38,6 +38,7 @@ object VpnControl {
             // exception it was rather than swallowing it, because the tun silently not coming up
             // looks identical to the VPN having no effect.
             AppLog.w("VpnControl: Failed to start VPN (${e.javaClass.simpleName}: ${e.message})")
+            startRequests.abandon(request)
         }
     }
 
@@ -79,6 +80,9 @@ object VpnControl {
 
     fun isVpnAvailable(): Boolean = true
 
+    /** True while DummyVpnService holds any descriptor, Self Mode or session, or a start is pending. */
+    fun isDummyVpnUp(): Boolean = DummyVpnService.isUp() || startRequests.isPending
+
     /**
      * The settings toggle's copy, which lives in `app/src/github/res/values/strings.xml`.
      *
@@ -90,7 +94,9 @@ object VpnControl {
     @StringRes
     val toggleNameRes: Int = R.string.keep_dummy_vpn
     @StringRes
-    val toggleDescriptionRes: Int = R.string.keep_dummy_vpn_description
+    val toggleDescriptionRes: Int = R.string.keep_dummy_vpn_summary
+    @StringRes
+    val toggleHelpRes: Int = R.string.keep_dummy_vpn_description
     @StringRes
     val consentDeniedRes: Int = R.string.keep_dummy_vpn_denied
 }

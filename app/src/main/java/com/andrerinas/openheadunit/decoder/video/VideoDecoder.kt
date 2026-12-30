@@ -16,9 +16,27 @@ import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/** One immutable size; readers retain a coherent pair without allocating or retiring notifications. */
+data class VideoSize(val width: Int, val height: Int)
+
+/**
+ * One dimension publication, bound to its original decoder worker, revision and listener.
+ * A listener posting work must check [isCurrent] on the UI thread immediately before applying
+ * it to its still-owned view. UI mutations are serialized there; no decoder lock covers UI work.
+ */
+class VideoDimensions internal constructor(
+    val width: Int,
+    val height: Int,
+    private val current: () -> Boolean,
+) {
+    fun isCurrent(): Boolean = current()
+}
 
 interface VideoDimensionsListener {
-    fun onVideoDimensionsChanged(width: Int, height: Int)
+    fun onVideoDimensionsChanged(dimensions: VideoDimensions)
 }
 
 /**
@@ -33,6 +51,8 @@ interface VideoDimensionsListener {
 class VideoDecoder(
     private val settings: Settings,
     private val elapsedRealtime: () -> Long = { SystemClock.elapsedRealtime() },
+    private val setThreadPriority: (Int) -> Unit = android.os.Process::setThreadPriority,
+    private val bundledDecoderAvailable: (CodecType) -> Boolean = { FfmpegVideoDecoder.isAvailable(it) },
     private val readMemory: () -> DeviceMemoryReading = {
         DeviceMemoryReading(
             DeviceMemoryProfile.NORMAL, totalRamMb = 0, heapLimitMb = 0, memoryClassMb = 0, systemLowRamFlag = false
@@ -41,6 +61,9 @@ class VideoDecoder(
 ) {
     companion object {
         private const val TIMEOUT_US = 10000L
+        // A ready output wakes the codec wait immediately; this is not a render delay.
+        // Bound idle polling well below the 2s stall watchdog.
+        private const val OUTPUT_TIMEOUT_US = 50_000L
         private const val MAX_RESTARTS_WITHOUT_FRAME = 3
 
         // sync_stall watchdog tuning. An intermittently slow decoder — one that renders, just not
@@ -57,8 +80,8 @@ class VideoDecoder(
         // ~8s from a mid-session reconfigure to the first frame on a session that then ran at
         // 50fps, so the 2s window above restarted codecs that were merely warming up - and each
         // restart resets the warm-up, which is how a healthy relaunch cascaded into the restart
-        // budget. Applies only while the session has already rendered (the codec type is proven,
-        // patience is cheap); a cold start keeps the 2s window so a genuinely dead component
+        // budget. Applies only after this projection has already rendered. A cold start keeps
+        // the 2s window so a genuinely dead component
         // still fails fast.
         private const val WARM_RECONFIGURE_FIRST_FRAME_GRACE_MS = 10000L
 
@@ -110,10 +133,9 @@ class VideoDecoder(
         // indistinguishable in the log from one that is running perfectly.
         private const val SYNC_STALL_SUPPRESSED_LOG_INTERVAL_MS = 10000L
 
-        // Widest buffer alignment any decoder pads a picture dimension out to. Used to sanity
-        // check a reported crop rectangle against the buffer geometry: a real crop is at most
-        // this far below the buffer, so anything further off is not describing this stream.
+        // Ordinary alignment padding. TI Ducati also reserves large reference-image borders.
         private const val MAX_ALIGNMENT_PADDING = 64
+        private const val TI_DUCATI_DECODER = "OMX.TI.DUCATI1.VIDEO.DECODER"
 
         // Bounds on a picture size read out of a parameter set. Android Auto projects between
         // 800x480 and 3840x2160; these are wide enough to accept anything a head unit could
@@ -200,25 +222,141 @@ class VideoDecoder(
     }
 
     private var codec: MediaCodec? = null
-    private var softwareVideoDecoder: FfmpegVideoDecoder? = null
+    @Volatile private var softwareVideoDecoder: FfmpegVideoDecoder? = null
     private var codecBufferInfo: MediaCodec.BufferInfo? = null
+    // decode() is a transport/preflight operation. Native creation and software decoding are
+    // serialized here, never under the UI-facing decoder or output-publication monitors.
+    private val nativeWorkLock = ReentrantLock()
+    private class NativeResources(var codec: MediaCodec? = null, var software: FfmpegVideoDecoder? = null)
+    private var nativeResources: NativeResources? = null
+    private var pendingRetirements = 0
+    private var retirementCompleteListener: (() -> Unit)? = null
+    private class RecoveryInput(
+        val generation: Long,
+        val surface: Surface,
+        var bytes: ByteArray,
+        var size: Int,
+        var keyframe: Boolean,
+        var forceSoftware: Boolean,
+        var announcedCodec: CodecType,
+        var configurationRevision: Long,
+        var streamLossGeneration: Long,
+        var continuityLost: Boolean = false,
+    )
+    private var recoveryInput: RecoveryInput? = null
+    @Volatile private var recoveryContinuityLost = false
+    private class StartRequest(
+        val resources: NativeResources,
+        val generation: Long,
+        val surface: Surface,
+        val type: CodecType,
+        val width: Int,
+        val height: Int,
+        val forceSoftware: Boolean,
+    )
+
+    /** Physical retirement is asynchronous; a new owner cannot allocate until it finishes. */
+    internal val hasPendingRetirement: Boolean get() = synchronized(this) { pendingRetirements != 0 }
+
+    /**
+     * Registers one retirement observer, replacing the previous one while retirement is pending.
+     * Calls [listener] immediately on the caller thread if nothing is retiring, otherwise on
+     * the retirement worker when retirement completes. Dispatch is outside decoder/native lock
+     * sections; locks already held by the caller are unaffected.
+     */
+    internal fun whenRetired(listener: () -> Unit) {
+        val immediate = synchronized(this) {
+            if (pendingRetirements == 0) true else {
+                retirementCompleteListener = listener
+                false
+            }
+        }
+        if (immediate) listener()
+    }
     @Volatile private var mSurface: Surface? = null
+    @Volatile private var surfaceKind = VideoSurfaceKind.UNKNOWN
+    val currentSurfaceKind: VideoSurfaceKind get() = surfaceKind
     // The surface last detached, so a teardown callback arriving after the detach is not mistaken for a stale one.
     private var detachedSurface: Surface? = null
-    // A native dequeue/release can outlive stop's bounded join. Without ownership fencing,
-    // the old worker can update dimensions, first-frame notifications or restart counters
-    // belonging to the replacement codec after a Surface change or reconnect.
-    // Output publication never takes this decoder's monitor: stop holds it while joining,
-    // so doing so would make that join wait on itself. Retire ownership under this separate
-    // lock before joining; native calls and callbacks stay outside it. Codec selection and
-    // format-specific recovery policies remain independent of this lifecycle boundary.
+    // Native calls ignore interrupt. Revoke publication before retiring an owner, then wait for
+    // its actual workers/operations off-thread before releasing its resources. Output publication
+    // never takes the decoder monitor; callbacks and native calls stay outside both monitors.
+    // Codec selection and format-specific recovery policies remain independent of this boundary.
     private val outputPublicationLock = Any()
     @Volatile private var outputThread: Thread? = null
     @Volatile private var running = false
     private var startTime = 0L
+    private var presentationController: com.andrerinas.openheadunit.aap.GalPresentationController? = null
+    private var presentationGeneration = 0L
+    @Volatile private var outputTiming: GalVideoOutputTiming? = null
 
-    private var mWidth = 0
-    private var mHeight = 0
+    @Synchronized internal fun bindPresentationController(controller: com.andrerinas.openheadunit.aap.GalPresentationController?) {
+        presentationController = controller
+    }
+
+    @Synchronized internal fun beginPresentationSession(generation: Long) {
+        if (presentationGeneration == 0L) {
+            // A pre-Start CSD packet may have started the codec. Its workers/listener keep the
+            // same bridge; replacing/retiring it here would strand all later DATA output.
+            outputTiming?.beginSession(presentationController, generation)
+        } else outputTiming?.retire()
+        presentationGeneration = generation
+    }
+
+    @Synchronized internal fun endPresentationSession() {
+        outputTiming?.retire()
+        presentationGeneration = 0L
+    }
+
+    private val sourceCadence = SourceCadence()
+
+    private fun newOutputTiming(
+        allowRenderedFeedback: Boolean = surfaceKind.supportsRenderedFeedback(Build.VERSION.SDK_INT),
+        expediteWhenBacklogged: (() -> Boolean)? = null,
+    ): GalVideoOutputTiming {
+        outputTiming?.retire()
+        sourceCadence.reset()
+        // Preflight/non-GAL decoding has no transport-owned presentation generation.
+        return GalVideoOutputTiming(if (presentationGeneration == 0L) null else presentationController,
+            presentationGeneration, surfaceKind, feedbackAllowed = allowRenderedFeedback,
+            expediteWhenBacklogged = expediteWhenBacklogged).also { outputTiming = it }
+    }
+
+    // Visible dimensions (actual output once available, otherwise the configuration fallback).
+    // Every pair/revision update is serialized with output publication.
+    @Volatile private var outputSize = VideoSize(0, 0)
+    // Offer identity is independent of the SPS/decoded dimensions used by the codec.
+    private var selectedWidth = 0
+    private var selectedHeight = 0
+    @Volatile private var selectedFps = 0
+    private val streamFps: Int get() = if (selectedFps > 0) selectedFps else settings.fpsLimit
+    // Counts successful MediaCodec output releases, including recovery-withheld pictures.
+    // This is not a SurfaceFlinger presentation measurement; bundled output is not reported.
+    private var galDecodedFrames = 0L
+
+    internal fun galPlaybackSample(): com.andrerinas.openheadunit.aap.GalPlaybackSample? =
+        synchronized(outputPublicationLock) {
+            val owner = outputThread
+            if (!running || owner == null || softwareVideoDecoder != null) null
+            else com.andrerinas.openheadunit.aap.GalPlaybackSample(owner, videoFrames = galDecodedFrames)
+        }
+
+    /** Start-selected dimensions and rate reach codec configuration and pipeline sizing. */
+    @Synchronized fun selectFormat(width: Int, height: Int, fps: Int, configurationIndex: Int = 0): Boolean {
+        if (width <= 0 || height <= 0 || fps <= 0) return false
+        val sizeChanged = if (selectedWidth > 0) selectedWidth != width || selectedHeight != height
+            else configurationIndex != 0
+        if ((codec != null || softwareVideoDecoder != null) && (sizeChanged || streamFps != fps)) {
+            stop("restart: GAL selected video format changed")
+        }
+        selectedWidth = width
+        selectedHeight = height
+        selectedFps = fps
+        // A first primary Start can inherit pre-Start SPS or decoded dimensions, even before
+        // a surface is available. The offered size is only a fallback for absent/other formats.
+        if (sizeChanged || outputSize.width == 0) updateDimensions(width, height)
+        return true
+    }
     private val parameterSets = ParameterSetCache()
     @Volatile private var currentCodecType = CodecType.H264
     private var currentCodecName: String? = null
@@ -235,7 +373,6 @@ class VideoDecoder(
     // 16MB of graphics memory for input alone on a 1GB unit, and nothing in our own log said so.
     private var requestedMaxInputSize = 0
     private var loggedInputBufferCapacity = false
-    private var loggedDecoderCapability = false
 
     /**
      * What the component claimed at configure time, kept so the backpressure line can quote it.
@@ -259,6 +396,9 @@ class VideoDecoder(
     // the restart ladder tell them apart, and it clears only when the session itself ends.
     // Written by the output thread and the software render path, read on the transport thread.
     @Volatile private var renderedThisSession = false
+    // A GAL Start can replace the encoded stream on the same projection connection. Keep its
+    // warm-up evidence for the stall watchdog without carrying over codec configuration or repair.
+    private var renderedBeforeMediaReplacement = false
 
     // sync_stall cooldown/cap state - see SYNC_STALL_* constants.
     private var syncStallRestartCount = 0
@@ -320,15 +460,30 @@ class VideoDecoder(
     // offerWithBackpressure() paces that thread by one queue slot - one frame period in steady
     // state - so the phone's ack window throttles it instead of frames being shed. Frames are
     // copied on the way in because the transport reuses the buffer it hands us.
-    private class PendingFrame(var data: ByteArray, var size: Int, var arrivalNanos: Long)
+    private class PendingFrame(
+        var data: ByteArray, var size: Int, var arrivalNanos: Long, var generation: Long = 0L,
+        var sourceTimeUs: Long = Long.MIN_VALUE, var receiverArrivalNs: Long = 0L,
+        var repairEligible: Boolean = true,
+    )
+    private class FeedOwner(
+        val thread: Thread,
+        val codec: MediaCodec,
+        val inputBuffers: Array<ByteBuffer>?,
+        val startTime: Long,
+        val type: CodecType,
+        val queue: ArrayBlockingQueue<PendingFrame>,
+        val generation: Long,
+        val timing: GalVideoOutputTiming?,
+    )
     // Re-derived per session by refreshPipelineSizing(), not fixed here. This object is built once
     // in AppComponent and lives for the whole process, so a depth chosen in the constructor
     // outlasted every settings change: a unit switched to 30fps kept the 60fps queue, and a log
     // could report "queue holds 15 frames, 500ms at 60fps" - two numbers that cannot both be right.
     @Volatile private var memoryReading: DeviceMemoryReading = readMemory()
-    @Volatile private var frameQueueCapacity = VideoFeedQueuePolicy.capacityFor(settings.fpsLimit)
+    @Volatile private var frameQueueCapacity = VideoFeedQueuePolicy.capacityFor(streamFps)
     @Volatile private var frameQueue = ArrayBlockingQueue<PendingFrame>(frameQueueCapacity)
     @Volatile private var framePool = ArrayBlockingQueue<PendingFrame>(frameQueueCapacity + 2)
+    @Volatile private var decoderGeneration = 0L
 
     @Volatile private var constrained = memoryReading.profile == DeviceMemoryProfile.CONSTRAINED
     @Volatile private var minPooledFrameBytes =
@@ -358,19 +513,20 @@ class VideoDecoder(
     // read thread - the two threads must not share unsynchronised counters.
     private var lastFeedPacingLogMs = 0L
     private var suppressedFeedPacingLogs = 0
-    // Volatile and identity-checked by the loop itself: interrupt() does not abort a MediaCodec
-    // call, so a feed thread parked in dequeueInputBuffer can outlive the join() below. If it
-    // does, stop() goes on to release the codec and a later start() sets running back to true -
-    // at which point a loop that only tested running would wake up and feed the *new* codec
-    // alongside the new thread, interleaving two frames into one input queue and inverting decode
-    // order. Testing identity as well means an outlived thread can only ever exit.
+    // Identity remains necessary after revocation: a native call may finish much later, and
+    // neither its result nor its queued callbacks belong to a subsequent decoder owner.
     @Volatile private var feedThread: Thread? = null
 
     // Reuse buffers for older API levels to minimize GC pressure
     private var inputBuffers: Array<ByteBuffer>? = null
-    private var legacyFrameBuffer: ByteArray? = null
 
     var dimensionsListener: VideoDimensionsListener? = null
+        get() = synchronized(outputPublicationLock) { field }
+        set(value) = synchronized(outputPublicationLock) {
+            field = value
+            dimensionsRevision++
+        }
+    private var dimensionsRevision = 0L
     var onFpsChanged: ((Int) -> Unit)? = null
     var softwareYuvFrameSink: SoftwareYuvFrameSink? = null
     private var frameCount = 0
@@ -423,7 +579,7 @@ class VideoDecoder(
     // being rebuilt: the codec is fine and the stream has nothing it can decode yet.
     var onKeyframeStarved: (() -> Unit)? = null
 
-    // Fired, throttled, when a frame is shed with the picture live - see notifyFrameDropped().
+    // Fired, throttled, when a frame is shed with the picture live - see recordFrameDropped().
     // The transport wires it to the same gain-only keyframe nudge corrupt-frame recovery uses.
     var onFrameDropped: (() -> Unit)? = null
 
@@ -455,9 +611,10 @@ class VideoDecoder(
      */
     @Volatile private var corruptionReportedMs = 0L
     @Volatile private var lastCorruptionReason = ""
+    // A monotonic sequence also distinguishes two reports in the same clock tick.
+    @Volatile private var streamLossGeneration = 0L
 
-    // Output-thread confined, except that resetConcealment() runs from stop()/setSurface() after
-    // the output thread has been joined. framesConcealed is on the throughput line.
+    // Output updates and lifecycle reset are fenced by the publication lock.
     private var concealState = CorruptionConcealmentPolicy.State.ARMED
     private var concealWindowOpenedMs = 0L
     private var consumedCorruptionMs = 0L
@@ -476,6 +633,7 @@ class VideoDecoder(
      * why they call this *above* that throttle, so a report the throttle swallows still conceals.
      */
     fun noteStreamCorrupted(reason: String) {
+        streamLossGeneration++
         lastCorruptionReason = reason
         corruptionReportedMs = elapsedRealtime()
     }
@@ -587,8 +745,16 @@ class VideoDecoder(
     /** Config-scanner answers already reported this session, so each is said once. */
     private val loggedContentKinds = HashSet<CodecConfigScanner.Content>()
 
-    val videoWidth: Int get() = mWidth
-    val videoHeight: Int get() = mHeight
+    /** Read once before building UI/API arguments; a later publication cannot change this pair. */
+    val videoSize: VideoSize get() = outputSize
+
+    /** Also retire already-captured notifications when a fallback changes without a callback. */
+    private fun updateDimensions(width: Int, height: Int): Boolean = synchronized(outputPublicationLock) {
+        if (outputSize.width == width && outputSize.height == height) return@synchronized false
+        outputSize = VideoSize(width, height)
+        dimensionsRevision++
+        true
+    }
 
     /**
      * Whether any frame of the current session has rendered. Distinguishes a decoder rebuilt under a
@@ -602,7 +768,7 @@ class VideoDecoder(
      * decoded from P-frames alone. See [PictureCredibilityPolicy].
      */
     val hasCrediblePicture: Boolean
-        get() = PictureCredibilityPolicy.hasCrediblePicture(
+        get() = !recoveryContinuityLost && PictureCredibilityPolicy.hasCrediblePicture(
             renderedSinceCodecStart = lastFrameRenderedMs != 0L,
             keyframeAccountingAvailable = !usingBundledSoftwareVideo,
             keyframeDecodedSinceCodecStart = keyframeRepair.keyframeDecoded,
@@ -635,8 +801,14 @@ class VideoDecoder(
         fun key(name: String): Int? =
             try { if (format.containsKey(name)) format.getInteger(name) else null } catch (e: Exception) { null }
 
-        val bufferWidth = key(MediaFormat.KEY_WIDTH) ?: mWidth
-        val bufferHeight = key(MediaFormat.KEY_HEIGHT) ?: mHeight
+        val formatWidth = key(MediaFormat.KEY_WIDTH)
+        val formatHeight = key(MediaFormat.KEY_HEIGHT)
+        val bufferWidth: Int
+        val bufferHeight: Int
+        synchronized(outputPublicationLock) {
+            bufferWidth = formatWidth ?: outputSize.width
+            bufferHeight = formatHeight ?: outputSize.height
+        }
 
         // Inclusive bounds, so the visible extent is right - left + 1.
         val cropLeft = key("crop-left")
@@ -644,8 +816,17 @@ class VideoDecoder(
         val cropTop = key("crop-top")
         val cropBottom = key("crop-bottom")
 
-        val cropWidth = if (cropLeft != null && cropRight != null) cropRight - cropLeft + 1 else 0
-        val cropHeight = if (cropTop != null && cropBottom != null) cropBottom - cropTop + 1 else 0
+        fun extent(start: Int?, end: Int?, limit: Int): Int =
+            if (start != null && end != null && start >= 0 && end >= start && end < limit) end - start + 1 else 0
+        val cropWidth = extent(cropLeft, cropRight, bufferWidth)
+        val cropHeight = extent(cropTop, cropBottom, bufferHeight)
+        val fullCrop = cropLeft != null && cropRight != null && cropTop != null && cropBottom != null
+        if (fullCrop && (cropWidth <= 1 || cropHeight <= 1)) return bufferWidth to bufferHeight
+        // On CQ1301 Ducati reports 896x576 for an 800x480 picture at (32,24). Its complete
+        // output crop describes the current picture, including after a resolution change.
+        if (currentCodecName.equals(TI_DUCATI_DECODER, ignoreCase = true) && formatWidth != null && formatHeight != null &&
+            cropWidth in MIN_PLAUSIBLE_DIMENSION..MAX_PLAUSIBLE_WIDTH &&
+            cropHeight in MIN_PLAUSIBLE_DIMENSION..MAX_PLAUSIBLE_HEIGHT) return cropWidth to cropHeight
 
         return croppedOr(cropWidth, bufferWidth) to croppedOr(cropHeight, bufferHeight)
     }
@@ -661,7 +842,7 @@ class VideoDecoder(
      * MediaCodec on the next restart.
      */
     private fun croppedOr(crop: Int, buffer: Int): Int =
-        if (buffer > 0 && crop in (buffer - MAX_ALIGNMENT_PADDING)..buffer) crop else buffer
+        if (crop > 0 && crop in (buffer - MAX_ALIGNMENT_PADDING)..buffer) crop else buffer
 
     /**
      * Handles dynamic video dimension changes during the session.
@@ -669,6 +850,14 @@ class VideoDecoder(
     private inline fun <T> publishOutput(owner: Thread, update: () -> T): T? =
         synchronized(outputPublicationLock) {
             if (!running || outputThread !== owner) null else update()
+        }
+
+    private fun isCurrentFeed(owner: FeedOwner): Boolean =
+        running && feedThread === owner.thread && decoderGeneration == owner.generation
+
+    private inline fun <T> publishFeed(owner: FeedOwner, update: () -> T): T? =
+        synchronized(outputPublicationLock) {
+            if (isCurrentFeed(owner)) update() else null
         }
 
     internal class OutputEvents(private val origin: String = "VideoDecoder.outputThreadLoop") {
@@ -691,26 +880,50 @@ class VideoDecoder(
         }
     }
 
+    /**
+     * Capture the listener with the source owner, not when the callback eventually dispatches.
+     * The second check belongs at the UI effect: dispatch itself can pause after its owner check.
+     * Snapshots/closures are allocated only for dimension notifications, never for each frame.
+     */
+    private fun captureDimensionsNotification(
+        width: Int, height: Int, owner: Thread? = null, software: Boolean = false,
+    ): (() -> Unit)? = synchronized(outputPublicationLock) {
+        if (width <= 0 || height <= 0) return@synchronized null
+        val listener = dimensionsListener ?: return@synchronized null
+        val generation = decoderGeneration
+        val revision = ++dimensionsRevision
+        val dimensions = VideoDimensions(width, height) {
+            synchronized(outputPublicationLock) {
+                decoderGeneration == generation && dimensionsRevision == revision &&
+                    dimensionsListener === listener &&
+                    (owner == null || (running && (if (software) feedThread else outputThread) === owner))
+            }
+        }
+        return@synchronized { listener.onVideoDimensionsChanged(dimensions) }
+    }
+
+    /** Reannounce retained stream dimensions for a newly attached view using the same UI fence. */
+    fun notifyVideoDimensions() {
+        val notification = synchronized(outputPublicationLock) {
+            captureDimensionsNotification(outputSize.width, outputSize.height, outputThread ?: feedThread, outputThread == null)
+        }
+        notification?.invoke()
+    }
+
     private fun handleOutputFormatChange(owner: MediaCodec, format: MediaFormat) {
         val self = Thread.currentThread()
         val (newWidth, newHeight) = displaySizeOf(format)
         val events = OutputEvents("VideoDecoder.handleOutputFormatChange")
         publishOutput(self) {
             events.info("Output Format Changed: $format")
-            if (mWidth != newWidth || mHeight != newHeight) {
-                mWidth = newWidth
-                mHeight = newHeight
+            if (updateDimensions(newWidth, newHeight)) {
                 events.info("Video dimensions changed via format: ${newWidth}x$newHeight")
             }
             // Every codec publishes its own output format, even when its size matches the
             // previous one. That previous worker may have retired after storing the size but
             // before dispatching its UI notification. Reannounce from the current owner so a
             // retained surface learns the size without allowing retired callbacks through.
-            if (newWidth > 0 && newHeight > 0) {
-                dimensionsListener?.let { listener ->
-                    events.callback { listener.onVideoDimensionsChanged(newWidth, newHeight) }
-                }
-            }
+            events.callback(captureDimensionsNotification(newWidth, newHeight, self))
         } ?: return
         events.dispatch { running && outputThread === self }
         if (!running || outputThread !== self) return
@@ -722,9 +935,9 @@ class VideoDecoder(
     /**
      * Sets the rendering surface and restarts the decoder if necessary.
      */
-    fun setSurface(surface: Surface?) {
+    fun setSurface(surface: Surface?, kind: VideoSurfaceKind = VideoSurfaceKind.UNKNOWN) {
         synchronized(this) {
-            if (mSurface === surface) return
+            if (mSurface === surface && surfaceKind == kind) return
 
             AppLog.i("New surface set: $surface")
             // Unconditional, not gated on a live codec: stop() is where the failure state
@@ -735,6 +948,7 @@ class VideoDecoder(
             // stop() is idempotent when nothing is running.
             stop(DecoderStopPolicy.REASON_NEW_SURFACE)
             mSurface = surface
+            surfaceKind = kind
             detachedSurface = null
             lastFrameRenderedMs = 0L
             keyframeRepair.reset()
@@ -742,6 +956,9 @@ class VideoDecoder(
             resetConcealment()
         }
     }
+
+    /** True while a valid Surface is attached. */
+    fun hasSurface(): Boolean = mSurface?.isValid == true
 
     /**
      * True when [surface] is the surface this decoder currently renders to.
@@ -809,64 +1026,92 @@ class VideoDecoder(
         restartsSinceLastFrame = 0
     }
 
-    /** Stops the decoder, terminates the output thread, and releases hardware resources. */
+    /**
+     * Revokes decoder ownership before returning; physical release may still be pending.
+     * Retirement waits off-thread for admitted native work and feed/output workers to finish.
+     * Use [whenRetired] to observe completion; replacement allocation stays gated while
+     * [hasPendingRetirement] is true.
+     */
     fun stop(reason: String = "unknown") {
         synchronized(this) {
             if (reason == DecoderStopPolicy.REASON_ACTIVITY_STOPPED ||
                 reason == DecoderStopPolicy.REASON_SCREEN_OFF_SLEEP) {
                 surfaceStopGeneration++
             }
+            var retiredFeed: Thread? = null
             val retiredOutput = synchronized(outputPublicationLock) {
                 running = false
+                outputTiming?.retire()
+                outputTiming = null
+                decoderNeedsRestart = false
+                decoderRestartReason = null
+                decoderGeneration++
+                galDecodedFrames = 0L
+                recoveryInput = null
+                recoveryContinuityLost = false
+                retiredFeed = feedThread
+                feedThread = null
+                // A retired poll must never receive replacement input, even when the
+                // configured capacity has not changed.
+                if (retiredFeed != null || frameQueue.isNotEmpty()) {
+                    val discarded = frameQueue
+                    frameQueue = ArrayBlockingQueue(frameQueueCapacity)
+                    // A wedged native worker needs only the frame it has already dequeued.
+                    discarded.clear()
+                }
+                // Pooled frames grow to the largest ever seen; do not retain 4K buffers.
+                framePool.clear()
+                pooledBytes.set(0)
                 outputThread.also { outputThread = null }
             }
-            try {
-                // A slow native call may outlive this join, but can no longer publish results.
-                if (retiredOutput != null && retiredOutput != Thread.currentThread()) {
-                    retiredOutput.interrupt()
-                    retiredOutput.join(500)
-                }
-            } catch (e: Exception) {}
 
-            // The join budget must exceed the longest MediaCodec call the feed thread can be
-            // inside, or this falls through to codec.release() while the thread is still in the
-            // codec - interrupt() does not abort a MediaCodec call, and calling into a released
-            // codec wedges some vendor components until the process dies. The feed loop checks
-            // running (cleared above) on every 10ms dequeue, so in practice it exits within one
-            // dequeue; 500ms covers the worst case with margin. The identity check against
-            // feedThread remains the backstop for a thread that overruns even this: it can only
-            // exit, never feed the next session's codec.
-            try {
-                if (feedThread != null && feedThread != Thread.currentThread()) {
-                    feedThread?.interrupt()
-                    feedThread?.join(500)
-                }
-            } catch (e: Exception) {}
-            feedThread = null
-            clearFrameQueue()
-            // Pooled frames grow to the largest ever seen and never shrink, so a 4K session would
-            // otherwise pin that size for the life of the process.
-            framePool.clear()
-            pooledBytes.set(0)
-
-            try {
-                codec?.stop()
-            } catch (e: Exception) {}
-            try {
-                codec?.release()
-            } catch (e: Exception) {
-                AppLog.e("Error releasing decoder", e)
-            }
-            try {
-                softwareVideoDecoder?.stop()
-            } catch (e: Exception) {
-                AppLog.e("Error releasing software video decoder", e)
+            val resources = nativeResources ?: if (codec != null || softwareVideoDecoder != null ||
+                retiredFeed != null || retiredOutput != null) NativeResources(codec, softwareVideoDecoder) else null
+            nativeResources = null
+            // A started software worker releases its decoder after its last callback; retirement
+            // joins that worker, so the release still precedes replacement allocation.
+            if (resources != null && retiredFeed != null && softwareVideoDecoder != null &&
+                resources.software === softwareVideoDecoder) resources.software = null
+            if (resources != null) {
+                pendingRetirements++
+                // A worker cannot wait for itself. One that stops its own owner is unwinding
+                // through this call, not inside a native operation, and exits on its next check.
+                val caller = Thread.currentThread()
+                val feedWorker = retiredFeed?.takeIf { it !== caller }
+                val outputWorker = retiredOutput?.takeIf { it !== caller }
+                // Admission stays closed until this single owner's retirement finishes. Repeated
+                // stops cannot create cleanup threads or allocate replacement codecs behind it.
+                Thread {
+                    // Wait for a configure/software decode already admitted before revocation.
+                    // Drop this lock before joining: a worker callback may reenter decode().
+                    nativeWorkLock.withLock {}
+                    try {
+                        feedWorker?.interrupt()
+                        outputWorker?.interrupt()
+                        joinRetiredWorker(feedWorker)
+                        joinRetiredWorker(outputWorker)
+                        try { resources.codec?.stop() } catch (_: Exception) {}
+                        try { resources.codec?.release() }
+                        catch (e: Exception) { AppLog.e("Error releasing decoder", e) }
+                        try { resources.software?.stop() }
+                        catch (e: Exception) { AppLog.e("Error releasing software video decoder", e) }
+                    } finally {
+                        val completion = synchronized(this) {
+                            pendingRetirements--
+                            if (pendingRetirements == 0) {
+                                retirementCompleteListener.also { retirementCompleteListener = null }
+                            } else null
+                        }
+                        try { completion?.invoke() } finally {
+                            nativeWorkLock.withLock { replayRecoveryInput() }
+                        }
+                    }
+                }.apply { name = "VideoDecoder-Retire"; isDaemon = true }.start()
             }
 
             codec = null
             softwareVideoDecoder = null
             inputBuffers = null
-            legacyFrameBuffer = null
             codecBufferInfo = null
             if (!DecoderStopPolicy.isDecoderRestart(reason)) {
                 restartsSinceLastFrame = 0
@@ -875,9 +1120,8 @@ class VideoDecoder(
                 syncStallRestartCount = 0
                 lastSyncStallRestartMs = 0L
             }
-            // Everything that describes the *stream* rather than this decoder instance survives
-            // anything short of the session ending, and only a real disconnect can change what the
-            // phone is sending.
+            // Keep bitstream configuration across codec and surface rebuilds, but not when the
+            // phone replaces the GAL media stream or the connection ends.
             //
             // The pinned codec type has to outlive a surface teardown because re-detecting on
             // whatever packet lands mid-teardown can misread an ordinary H.264 P-slice as HEVC and
@@ -887,11 +1131,18 @@ class VideoDecoder(
             // all, which is what the "Fallback to negotiated dimensions" line reports - measured
             // once per relaunch, on every backend, in every capture of the video-black round 6.
             if (DecoderStopPolicy.endsSession(reason)) {
+                renderedBeforeMediaReplacement = DecoderStopPolicy.replacesGalMediaStream(reason) &&
+                    (renderedThisSession || renderedBeforeMediaReplacement)
+                // A queued restart from the retired owner must not run on the next stream's input.
+                decoderNeedsRestart = false
+                decoderRestartReason = null
                 codecTypePinned = false
                 renderedThisSession = false
                 parameterSets.clear()
-                mWidth = 0
-                mHeight = 0
+                updateDimensions(0, 0)
+                selectedWidth = 0
+                selectedHeight = 0
+                selectedFps = 0
                 loggedParameterSet = false
                 // Session-scoped, like everything else in this block: a restart does not change what
                 // the phone is sending, so a change reported across one would be reporting the
@@ -911,7 +1162,6 @@ class VideoDecoder(
             loggedFirstSoftwareFrame = false
             loggedFirstHardwareFrame = false
             loggedInputBufferCapacity = false
-            loggedDecoderCapability = false
             decoderCapability = null
             backpressureWindows = 0
             reportedBackpressure = false
@@ -939,26 +1189,47 @@ class VideoDecoder(
         }
     }
 
+    private fun joinRetiredWorker(worker: Thread?) {
+        if (worker == null) return
+        while (worker.isAlive) {
+            try { worker.join() } catch (_: InterruptedException) { /* Native work is not cancelled. */ }
+        }
+    }
+
     private fun scheduleRestart(reason: String) {
         decoderRestartReason = reason
         decoderNeedsRestart = true
     }
 
     /**
-     * Main entry point for decoding a video/control packet.
-     *
-     * Reports nothing back to the caller, but may pace it: with the feed queue full this blocks
-     * the calling thread for up to [VideoFeedThrottlePolicy.WAIT_BUDGET_MS], which is what
-     * throttles the phone through its ack window - see [offerWithBackpressure]. A frame that
-     * outlasts even that wait is lost here, and once the picture is live the loss asks the phone
-     * for a keyframe - see [notifyFrameDropped] for the shape of that ask and why it stays silent
-     * before the first rendered frame.
+     * Call from a transport/preflight worker; native creation is serialized.
+     * Keep [buffer] stable until return; queued/retained input is copied. Do not call on the UI thread.
+     * Most backends pace video dispatch with its ACK held when the queue is full, for up to
+     * [VideoFeedThrottlePolicy.WAIT_BUDGET_MS] through [offerWithBackpressure]; this budget does
+     * not bound the whole call. Timed software output may be deliberately waiting for a deadline,
+     * so its enqueue never waits for a slot or retains wire credit. A frame outlasting admission
+     * is dropped; [recordFrameDropped] requests keyframes only after the first rendered frame,
+     * with rate limiting.
      */
-    fun decode(buffer: ByteArray, offset: Int, size: Int, forceSoftware: Boolean, announcedCodec: CodecType) {
-        var repairedKeyframeCallback: (() -> Unit)? = null
-        val frame = synchronized(this) {
+    fun decode(buffer: ByteArray, offset: Int, size: Int, forceSoftware: Boolean, announcedCodec: CodecType,
+               sourceTimeUs: Long? = null, receiverArrivalNs: Long = System.nanoTime()) {
+        nativeWorkLock.withLock {
+            // Live input must not overtake the retained restart picture when retirement finishes.
+            replayRecoveryInput()
+            decodeLocked(buffer, offset, size, forceSoftware, announcedCodec, sourceTimeUs, receiverArrivalNs)
+        }
+    }
+
+    private fun decodeLocked(
+        buffer: ByteArray, offset: Int, size: Int, forceSoftware: Boolean, announcedCodec: CodecType,
+        sourceTimeUs: Long?, receiverArrivalNs: Long, recovery: RecoveryInput? = null,
+    ) {
+        var request: StartRequest? = null
+        val generation = synchronized(this) {
+            if (recovery != null &&
+                (decoderGeneration != recovery.generation || mSurface !== recovery.surface)) return
             // Input-side liveness: bytes are arriving from the phone right now.
-            lastInputBytesReceivedMs = elapsedRealtime()
+            if (recovery == null) lastInputBytesReceivedMs = elapsedRealtime()
 
             // Check if a restart was requested by output thread
             if (decoderNeedsRestart) {
@@ -990,28 +1261,10 @@ class VideoDecoder(
                 onDecoderError?.invoke(restartReason)
             }
 
-
-            // Buffer management for backward compatibility
-            // Modern devices (API 21+) use the original buffer with offset/size to avoid GC pressure.
-            val frameData: ByteArray
-            val frameOffset: Int
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
-                if (legacyFrameBuffer == null || legacyFrameBuffer!!.size < size) {
-                    legacyFrameBuffer = ByteArray(size + 1024)
-                }
-                System.arraycopy(buffer, offset, legacyFrameBuffer!!, 0, size)
-                frameData = legacyFrameBuffer!!
-                frameOffset = 0
-            } else {
-                frameData = buffer
-                frameOffset = offset
-            }
-
-
             // Strong stream evidence belongs to the session, not to a successfully created owner.
             // Keep it while a surface is absent or the first decoder creation fails.
             if (codec == null && softwareVideoDecoder == null && !codecTypePinned) {
-                val detectedType = CodecTypeSelectionPolicy.detect(frameData, frameOffset, size)
+                val detectedType = CodecTypeSelectionPolicy.detect(buffer, offset, size)
                 val selected = CodecTypeSelectionPolicy.select(detectedType, announcedCodec)
                 if (selected != currentCodecType) {
                     if (detectedType != null) {
@@ -1020,8 +1273,7 @@ class VideoDecoder(
                         decoderPermanentlyFailed = false
                     }
                     parameterSets.clear()
-                    mWidth = 0
-                    mHeight = 0
+                    updateDimensions(0, 0)
                 }
                 currentCodecType = selected
                 codecTypePinned = detectedType != null
@@ -1036,66 +1288,146 @@ class VideoDecoder(
 
             // Capture the entire access unit on every backend, including while an owner is
             // running or absent. Recovery must retain all configurations the live decoder saw.
-            scanAndApplyConfig(frameData, frameOffset, size, currentCodecType)
+            val hasPicture = scanAndApplyConfig(buffer, offset, size, currentCodecType)
             if (decoderPermanentlyFailed) return
 
             if (codec == null && softwareVideoDecoder == null) {
-                if (mWidth == 0) {
-                    val negotiatedW = HeadUnitScreenConfig.getNegotiatedWidth()
-                    val negotiatedH = HeadUnitScreenConfig.getNegotiatedHeight()
+                if (outputSize.width == 0) {
+                    val negotiatedW = if (selectedWidth > 0) selectedWidth else HeadUnitScreenConfig.getNegotiatedWidth()
+                    val negotiatedH = if (selectedHeight > 0) selectedHeight else HeadUnitScreenConfig.getNegotiatedHeight()
                     if (negotiatedW > 0 && negotiatedH > 0) {
                         AppLog.i("Fallback to negotiated dimensions: ${negotiatedW}x${negotiatedH}")
-                        mWidth = negotiatedW
-                        mHeight = negotiatedH
-                        dimensionsListener?.onVideoDimensionsChanged(mWidth, mHeight)
+                        val notification = synchronized(outputPublicationLock) {
+                            updateDimensions(negotiatedW, negotiatedH)
+                            captureDimensionsNotification(negotiatedW, negotiatedH)
+                        }
+                        notification?.invoke()
                     }
                 }
 
                 if (mSurface == null || !mSurface!!.isValid) return
-                if (mWidth == 0 || mHeight == 0) return
+                val dimensions = videoSize
+                if (dimensions.width == 0 || dimensions.height == 0) return
 
-                if (VideoDecoderBackendPolicy.useBundled(currentCodecType, settings.forceSoftwareDecoding || forceSoftware, settings.softwareVideoDecoder)) {
-                    startBundledVideo(currentCodecType, mWidth, mHeight)
-                } else {
-                    start(currentCodecType.mimeType, settings.forceSoftwareDecoding || forceSoftware, mWidth, mHeight)
+                // Retain one owned AU while disposal stalls. Prefer a decodable keyframe to
+                // dependent slices, so the restart-triggering IDR (or its requested replacement)
+                // still produces a picture if the phone goes idle before retirement finishes.
+                if (pendingRetirements != 0) {
+                    if (hasPicture) retainRecoveryInput(buffer, offset, size, forceSoftware, announcedCodec)
+                    return
                 }
+                refreshPipelineSizing()
+                val resources = NativeResources()
+                nativeResources = resources
+                request = StartRequest(resources, decoderGeneration, mSurface!!, currentCodecType,
+                    dimensions.width, dimensions.height, settings.forceSoftwareDecoding || forceSoftware)
             }
 
-            softwareVideoDecoder?.let { decoder ->
-                val renderedFrames = try {
-                    decoder.decode(frameData, frameOffset, size)
-                } catch (e: Exception) {
-                    AppLog.e("Bundled ${currentCodecType.displayName} output failed", e)
-                    scheduleRestart("software_video_output_exception")
-                    return@synchronized null
-                }
-                if (renderedFrames > 0) {
-                    if (decoder.outputWidth > 0 && decoder.outputHeight > 0 &&
-                        (mWidth != decoder.outputWidth || mHeight != decoder.outputHeight)) {
-                        mWidth = decoder.outputWidth
-                        mHeight = decoder.outputHeight
-                        dimensionsListener?.onVideoDimensionsChanged(mWidth, mHeight)
-                    }
-                    onSoftwareFramesRendered(renderedFrames)
-                    if (decoder.keyframeRendered) repairedKeyframeCallback = onKeyframeObserved
-                } else if (renderedFrames < 0) {
-                    AppLog.e("Bundled ${currentCodecType.displayName} decoder failed with code $renderedFrames")
-                    scheduleRestart("software_video_error_$renderedFrames")
-                }
-                return@synchronized null
-            }
-
-            if (codec == null) return
-
-            prepareFrame(frameData, frameOffset, size)
+            decoderGeneration
         }
-        // Notify other owners only after releasing the decoder's state monitor.
-        repairedKeyframeCallback?.invoke()
+        request?.let {
+            if (VideoDecoderBackendPolicy.useBundled(
+                    it.type, it.forceSoftware, settings.softwareVideoDecoder, bundledDecoderAvailable
+                )) {
+                startBundledVideo(it)
+            } else {
+                start(it)
+            }
+        }
+        val frame = synchronized(this) {
+            if (generation != decoderGeneration) return
+            if (codec == null && softwareVideoDecoder == null) return
+            // A fragment loss never delivered to decode() can still be newer than this picture.
+            val repairEligible = recovery == null ||
+                (!recovery.continuityLost && recovery.streamLossGeneration == streamLossGeneration)
+            if (!repairEligible) recoveryContinuityLost = true
+            val prepared = if (recovery != null) PendingFrame(buffer, size, System.nanoTime(), generation)
+                else prepareFrame(buffer, offset, size)
+            prepared?.also {
+                it.sourceTimeUs = sourceTimeUs ?: Long.MIN_VALUE
+                it.receiverArrivalNs = receiverArrivalNs
+                it.repairEligible = repairEligible
+            }
+        }
 
         // Outside the monitor on purpose: stop() synchronizes on this object, and a wait held
         // inside it would block the teardown for up to the whole budget. Out here stop() clears
         // running and the wait aborts within one slice.
-        frame?.let { offerWithBackpressure(it) }
+        frame?.let {
+            if (softwareVideoDecoder != null && outputTiming?.controlsPresentation() == true) offerSoftwareFrame(it)
+            else offerWithBackpressure(it)
+        }
+    }
+
+    // Both methods run under nativeWorkLock; state ownership is still checked under the decoder
+    // monitor because a UI stop never waits for that native lock.
+    private fun retainRecoveryInput(
+        buffer: ByteArray, offset: Int, size: Int, forceSoftware: Boolean, announcedCodec: CodecType,
+    ) {
+        val lossGeneration = streamLossGeneration
+        val surface = mSurface ?: return
+        val keyframe = VideoKeyframeScanner.containsKeyframe(buffer, offset, size, currentCodecType == CodecType.H265)
+        val previous = recoveryInput
+        // With one slot, either the newer dependent picture or its predecessor is discarded.
+        // An independent picture supersedes that gap, but still counts the displaced picture.
+        if (previous != null) {
+            synchronized(outputPublicationLock) { framesDropped++ }
+            if (!keyframe) {
+                previous.continuityLost = true
+                if (previous.keyframe) return
+            }
+        }
+        val pending = previous ?: RecoveryInput(decoderGeneration, surface, ByteArray(size),
+            size, keyframe, forceSoftware, announcedCodec, parameterSets.revision,
+            lossGeneration).also { recoveryInput = it }
+        if (pending.bytes.size < size) pending.bytes = ByteArray(size)
+        System.arraycopy(buffer, offset, pending.bytes, 0, size)
+        pending.size = size
+        pending.keyframe = keyframe
+        if (keyframe) pending.continuityLost = false
+        pending.forceSoftware = forceSoftware
+        pending.announcedCodec = announcedCodec
+        pending.configurationRevision = parameterSets.revision
+        pending.streamLossGeneration = lossGeneration
+    }
+
+    private fun replayRecoveryInput() {
+        var configurationChanged = false
+        val pending = synchronized(this) {
+            if (pendingRetirements != 0) return
+            val pending = recoveryInput.also { recoveryInput = null } ?: return
+            if (decoderGeneration != pending.generation || mSurface !== pending.surface ||
+                !pending.surface.isValid) return
+            if (pending.configurationRevision != parameterSets.revision) {
+                // A newer configuration can reuse an SPS/PPS ID. Replaying the older AU would
+                // overwrite that session cache (and the native decoder's in-band state). Keep
+                // the newest configuration and recover from a fresh keyframe instead. Even a
+                // new, independent ID invalidates conservatively; no slice dependency guess.
+                configurationChanged = true
+                pending.continuityLost = true
+                synchronized(outputPublicationLock) {
+                    recoveryContinuityLost = true
+                    framesDropped++
+                }
+            }
+            pending
+        }
+        if (!configurationChanged) {
+            // A replay is shown on arrival: its source clock belongs to the retired stream position.
+            decodeLocked(pending.bytes, 0, pending.size, pending.forceSoftware, pending.announcedCodec,
+                sourceTimeUs = null, receiverArrivalNs = System.nanoTime(), recovery = pending)
+        }
+        if (pending.continuityLost) {
+            // An older IDR restores a still picture, not references discarded after it. It must
+            // not acknowledge transport repair. Keep normal live admission and ask for a newer
+            // keyframe through the existing lost-reference recovery path.
+            val events = OutputEvents("VideoDecoder.retirementGap")
+            events.callback(onFrameDropped)
+            events.dispatch {
+                decoderGeneration == pending.generation && mSurface === pending.surface &&
+                    pending.surface.isValid && recoveryContinuityLost
+            }
+        }
     }
 
     /**
@@ -1112,6 +1444,8 @@ class VideoDecoder(
 
         System.arraycopy(frameData, frameOffset, frame.data, 0, size)
         frame.size = size
+        frame.generation = decoderGeneration
+        frame.repairEligible = true
         // Stamped here, not where the frame is handed over: the feed thread drains a backlog in
         // a few milliseconds, so timestamps taken there would give a dozen frames near-identical
         // values and flatten the cadence the codec sees.
@@ -1119,13 +1453,45 @@ class VideoDecoder(
         return frame
     }
 
+    /** Software output can wait for presentation; that wait must never retain wire credit. */
+    private fun offerSoftwareFrame(frame: PendingFrame) {
+        val generation = frame.generation
+        val events = synchronized(outputPublicationLock) {
+            if (!running || generation != decoderGeneration) return
+            val queue = frameQueue
+            if (queue.offer(frame)) return
+            val isHevc = currentCodecType == CodecType.H265
+            if (VideoKeyframeScanner.isIdrAccessUnit(frame.data, frame.size, isHevc)) {
+                // Preserve the queued prefix, including configuration and any earlier keyframe.
+                // An IDR can cut the prediction chain at the tail; no surviving picture then
+                // depends on the evicted access unit. Don't infer the same for a HEVC CRA.
+                val tail = queue.lastOrNull()
+                if (tail != null && VideoKeyframeScanner.containsOnlyNonIdrSlices(tail.data, tail.size, isHevc)) {
+                    if (queue.offer(frame)) return
+                    if (queue.remove(tail)) {
+                        // Producers are serialized on the video dispatcher; the worker can only
+                        // remove entries. Recycle only after remove() transfers queue ownership.
+                        check(queue.offer(frame))
+                        recycleFrame(tail)
+                        framesDropped++
+                        return
+                    }
+                }
+                // The consumer may have polled the tail during inspection.
+                if (queue.offer(frame)) return
+            }
+            recycleFrame(frame)
+            OutputEvents("VideoDecoder.offerSoftwareFrame").also { recordFrameDropped(it) }
+        }
+        events.dispatch { running && generation == decoderGeneration }
+    }
+
     /**
-     * Places the frame on the feed queue, pacing the transport's read thread when it is full.
+     * Places the frame on the feed queue, pacing video dispatch when it is full.
      *
-     * The bounded stall is the point, not a hazard. While this thread waits, no further messages
-     * are read or acked, so the phone's unacked-message window closes and the phone slows to the
-     * rate the codec actually drains - the protocol's own flow control, doing the throttling that
-     * shedding used to fake. A full queue plus an arriving frame only ever happens when the phone
+     * A bounded wait holds this frame's ACK on the video dispatcher, not the socket reader.
+     * With the phone's credit window closed, it slows to the rate the codec actually drains.
+     * A full queue plus an arriving frame only ever happens when the phone
      * is outrunning the codec, so in steady state the wait per frame is one frame period, and a
      * link-stall backlog (phone silent, queue draining) never blocks here at all.
      *
@@ -1134,21 +1500,24 @@ class VideoDecoder(
      * runs a fixed keyframe period measured at ~69s, beyond anything the focus-cycle ladder can
      * repair when the drops keep coming.
      *
-     * Budget expiry still sheds the frame: the feed thread's own give-up frees a slot every
-     * [VideoFeedQueuePolicy.INPUT_DEQUEUE_PATIENCE_MS], so outlasting the budget means the codec
-     * took nothing for the whole wait - a wedge, which belongs to the sync_stall watchdog, with
-     * [notifyFrameDropped]'s keyframe ask covering the picture that frame cost.
+     * Budget expiry still sheds the frame: a full queue for the whole budget means the
+     * decoder made no progress, with [recordFrameDropped]'s keyframe ask covering the loss.
      */
     private fun offerWithBackpressure(frame: PendingFrame) {
+        val generation = frame.generation
         // Read once: this runs outside the monitor, and a session start on the same thread can
         // have replaced the queue between two reads of the field.
-        val queue = frameQueue
-        if (queue.offer(frame)) return
+        val queue = synchronized(outputPublicationLock) {
+            if (!running || generation != decoderGeneration) return
+            if (frameQueue.offer(frame)) return
+            frameQueue
+        }
 
         val waitStart = elapsedRealtime()
         var accepted = false
         var elapsed = 0L
-        while (!accepted && VideoFeedThrottlePolicy.shouldKeepWaiting(elapsed, running)) {
+        while (!accepted && generation == decoderGeneration &&
+            VideoFeedThrottlePolicy.shouldKeepWaiting(elapsed, running)) {
             accepted = try {
                 queue.offer(frame, VideoFeedThrottlePolicy.OFFER_SLICE_MS, TimeUnit.MILLISECONDS)
             } catch (e: InterruptedException) {
@@ -1162,17 +1531,23 @@ class VideoDecoder(
         // paced, and a wait that ran out the budget paced it for the whole budget - counting only
         // the admitted ones would zero the largest waits there are and make a wedge read as a
         // session that never waited at all.
-        enqueueWaitMs += elapsedRealtime() - waitStart
-
-        if (accepted) {
-            logFeedPacing()
-        } else {
-            recycleFrame(frame)
-            // A teardown fails the offer the same way a wedge does - stop() clears running and
-            // empties the queue. Say nothing then: the frame is moot and the keyframe ask would
-            // fire on every ordinary stop.
-            if (running) notifyFrameDropped()
+        val events = if (accepted) null else OutputEvents("VideoDecoder.offerWithBackpressure")
+        val pacingMessage = synchronized(outputPublicationLock) {
+            if (generation != decoderGeneration || !running) {
+                if (accepted) queue.remove(frame)
+                return
+            }
+            enqueueWaitMs += elapsedRealtime() - waitStart
+            if (accepted) {
+                feedPacingMessage()
+            } else {
+                recycleFrame(frame)
+                recordFrameDropped(checkNotNull(events))
+                null
+            }
         }
+        pacingMessage?.let { AppLog.i(it) }
+        events?.dispatch { running && generation == decoderGeneration }
     }
 
     /**
@@ -1181,24 +1556,25 @@ class VideoDecoder(
      * Called from the transport's read thread only. The throughput line's `enqueueWait` carries
      * the magnitude; this line only says it began.
      */
-    private fun logFeedPacing() {
+    private fun feedPacingMessage(): String? {
         val now = elapsedRealtime()
         if (lastFeedPacingLogMs != 0L && now - lastFeedPacingLogMs < FEED_DROP_LOG_INTERVAL_MS) {
             suppressedFeedPacingLogs++
-            return
+            return null
         }
         lastFeedPacingLogMs = now
         val alsoSuppressed =
             if (suppressedFeedPacingLogs > 0) " (+$suppressedFeedPacingLogs more since the last line)" else ""
         suppressedFeedPacingLogs = 0
-        AppLog.i("Feed queue full - pacing the transport thread instead of shedding frames%s", alsoSuppressed)
+        return "Feed queue full - pacing the transport thread instead of shedding frames$alsoSuppressed"
     }
 
     /** Takes a buffer from the pool, growing it if this frame does not fit, or allocates one. */
     private fun borrowFrame(size: Int): PendingFrame {
-        val pooled = framePool.poll()
+        val pooled = synchronized(outputPublicationLock) {
+            framePool.poll()?.also { pooledBytes.addAndGet(-it.data.size) }
+        }
         if (pooled != null) {
-            pooledBytes.addAndGet(-pooled.data.size)
             if (pooled.data.size < size) pooled.data = ByteArray(maxOf(size, minPooledFrameBytes))
             return pooled
         }
@@ -1213,9 +1589,12 @@ class VideoDecoder(
      * behaviour exactly.
      */
     private fun recycleFrame(frame: PendingFrame) {
-        val bytes = frame.data.size
-        if (pooledBytes.get().toLong() + bytes > pooledByteBudget.toLong()) return
-        if (framePool.offer(frame)) pooledBytes.addAndGet(bytes)
+        synchronized(outputPublicationLock) {
+            if (frame.generation != decoderGeneration) return
+            val bytes = frame.data.size
+            if (pooledBytes.get().toLong() + bytes > pooledByteBudget.toLong()) return
+            if (framePool.offer(frame)) pooledBytes.addAndGet(bytes)
+        }
     }
 
     /**
@@ -1237,87 +1616,73 @@ class VideoDecoder(
      * [com.andrerinas.openheadunit.decoder.video.WarmRelaunchKeyframePolicy], which must not have a second
      * decider reaching for the same lever underneath it.
      */
-    private fun notifyFrameDropped() {
+    private fun recordFrameDropped(events: OutputEvents) {
         framesDropped++
         val now = elapsedRealtime()
         if (VideoRecoveryPolicy.shouldRequestOnDroppedFrame(lastFrameRenderedMs != 0L, now, lastDropKeyframeRequestMs)) {
             lastDropKeyframeRequestMs = now
-            AppLog.w("VideoDecoder: dropped a reference frame, requesting keyframe")
-            onFrameDropped?.invoke()
+            events.warn("VideoDecoder: dropped a reference frame, requesting keyframe")
+            events.callback(onFrameDropped)
         }
     }
 
     /**
-     * Drains the feed queue into the codec. Deliberately does not hold this object's monitor:
-     * stop() does, and joins this thread while holding it. Follows the output thread's contract
-     * instead - read [codec] once, and let stop() clear [running] and interrupt before releasing.
+     * Drains the feed queue into its captured codec without the decoder monitor. Retirement
+     * revokes publication first and waits for this entire loop before native disposal.
      */
     private fun feedThreadLoop() {
+        val self = Thread.currentThread()
+        val owner = synchronized(outputPublicationLock) {
+            if (!running || feedThread !== self) return
+            FeedOwner(self, codec ?: return, inputBuffers, startTime, currentCodecType, frameQueue, decoderGeneration, outputTiming)
+        }
         AppLog.i(
             "Feed thread started (queue holds $frameQueueCapacity frames, " +
-                "${VideoFeedQueuePolicy.heldMsAt(settings.fpsLimit)}ms at ${settings.fpsLimit}fps)"
+                "${VideoFeedQueuePolicy.heldMsAt(streamFps)}ms at ${streamFps}fps)"
         )
-        // Read once, not per frame: this thread must not touch SharedPreferences on its hot path,
-        // and a mid-session change taking effect silently is exactly what the loud line prevents.
+        // Read once, not per frame: avoid SharedPreferences on the hot path and do not silently
+        // change a running session's debug hold after its startup diagnostic has been emitted.
         val feedHoldMs = settings.debugVideoFeedHoldMs
         if (feedHoldMs > 0) {
-            AppLog.w(
-                "Feed thread: DEBUG hold ${feedHoldMs}ms per frame - simulating a decoder slower " +
-                    "than the stream. No real fault looks like this line."
-            )
+            AppLog.w("Feed thread: DEBUG hold ${feedHoldMs}ms per frame - simulating a decoder slower " +
+                "than the stream. No real fault looks like this line.")
         }
-        val self = Thread.currentThread()
-        while (running && feedThread === self) {
+        val events = OutputEvents("VideoDecoder.feedThreadLoop")
+        val isCurrent = { isCurrentFeed(owner) }
+        while (isCurrentFeed(owner)) {
             val frame = try {
-                frameQueue.poll(FEED_POLL_MS, TimeUnit.MILLISECONDS)
-            } catch (e: InterruptedException) {
+                owner.queue.poll(FEED_POLL_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
                 break
             } ?: continue
-
             try {
-                if (!FeedLoopPolicy.shouldFeed(running, feedThread === self, codec != null, decoderNeedsRestart)) continue
-                val buf = ByteBuffer.wrap(frame.data, 0, frame.size)
-                when (feedInputBuffer(buf, frame.arrivalNanos)) {
-                    FeedResult.FED -> {
-                        framesFed++
-                        // After the feed, not inside the codec wait, so inputWait stays honest:
-                        // the hold reads as a full queue and a paced transport while the codec
-                        // itself keeps decoding and rendering - the shape of a real decoder at
-                        // its ceiling.
-                        if (feedHoldMs > 0) {
-                            try {
-                                Thread.sleep(feedHoldMs.toLong())
-                            } catch (e: InterruptedException) {
-                                Thread.currentThread().interrupt()
-                            }
+                if (frame.generation != owner.generation || !FeedLoopPolicy.shouldFeed(
+                        running, feedThread === owner.thread, codec === owner.codec, decoderNeedsRestart
+                    )) continue
+                val result = feedInputBuffer(owner, events, ByteBuffer.wrap(frame.data, 0, frame.size), frame.arrivalNanos,
+                    frame.sourceTimeUs, frame.receiverArrivalNs, frame.repairEligible)
+                publishFeed(owner) {
+                    when (result) {
+                        FeedResult.FED -> framesFed++
+                        // Errors and oversized inputs already have their own diagnostics. Calling
+                        // logFeedDrop here would incorrectly relabel them as a full input buffer.
+                        FeedResult.DROPPED_TOO_LARGE, FeedResult.ERROR -> recordFrameDropped(events)
+                        FeedResult.NO_INPUT_BUFFER -> if (!decoderNeedsRestart) {
+                            // Only a current, non-restarting worker reports saturation; shutdown
+                            // also interrupts admission but must not request a keyframe on every stop.
+                            // recordFrameDropped stays quiet before the first rendered picture.
+                            // Persistent lack of progress still belongs to the output watchdog.
+                            logFeedDrop(events)
+                            recordFrameDropped(events)
                         }
                     }
-                    // Counted and answered where the real buffer capacity is known.
-                    FeedResult.DROPPED_TOO_LARGE -> {}
-                    FeedResult.ERROR -> {
-                        // Already logged with the exception where it happened; logFeedDrop would
-                        // relabel it "Input buffer full", which is the one thing it was not. The
-                        // frame is a lost reference frame all the same, so ask for the keyframe.
-                        if (running && feedThread === self && codec != null) {
-                            notifyFrameDropped()
-                        }
-                    }
-                    FeedResult.NO_INPUT_BUFFER -> {
-                        // A teardown fails the same way a full queue does. Say nothing in that
-                        // case: the frame is moot and the log line would appear on every
-                        // ordinary stop.
-                        if (running && feedThread === self && codec != null) {
-                            // The codec had no free input buffer for the whole wait. Drop the
-                            // frame and carry on, asking for the keyframe that repairs the
-                            // picture - see notifyFrameDropped(), whose rendered-frame gate keeps
-                            // this quiet in the window where it used to misfire: within a second
-                            // of the decoder starting, while the component is merely draining its
-                            // first buffers. A decoder that is genuinely stuck rather than busy
-                            // is still caught by the sync_stall watchdog.
-                            logFeedDrop("")
-                            notifyFrameDropped()
-                        }
-                    }
+                }
+                events.dispatch(isCurrent)
+                // Hold only after accepted input, so the knob models a slow consumer without
+                // consuming the codec's own input-dequeue patience budget.
+                if (result == FeedResult.FED && feedHoldMs > 0 && isCurrentFeed(owner)) {
+                    try { Thread.sleep(feedHoldMs.toLong()) }
+                    catch (_: InterruptedException) { break }
                 }
             } catch (e: Exception) {
                 AppLog.w("Feed thread error: ${e.message}")
@@ -1325,15 +1690,16 @@ class VideoDecoder(
                 recycleFrame(frame)
             }
         }
+        events.dispatch(isCurrent)
         AppLog.i("Feed thread stopped")
     }
 
     /**
      * Reports a frame the codec had no room for, at most once per [FEED_DROP_LOG_INTERVAL_MS].
      *
-     * Called from the feed thread only, so the counters need no synchronisation.
+     * Called by the current feed worker under the publication lock; diagnostics dispatch afterward.
      */
-    private fun logFeedDrop(detail: String) {
+    private fun logFeedDrop(events: OutputEvents) {
         val now = elapsedRealtime()
         if (lastFeedDropLogMs != 0L && now - lastFeedDropLogMs < FEED_DROP_LOG_INTERVAL_MS) {
             suppressedFeedDropLogs++
@@ -1342,16 +1708,15 @@ class VideoDecoder(
         lastFeedDropLogMs = now
         val alsoSuppressed = if (suppressedFeedDropLogs > 0) " (+$suppressedFeedDropLogs more since the last line)" else ""
         suppressedFeedDropLogs = 0
-        AppLog.w("Input buffer full. Dropping frame.%s%s", detail, alsoSuppressed)
+        events.warn("Input buffer full. Dropping frame.$alsoSuppressed")
     }
 
     /**
-     * Re-reads what sizes the pipeline: the user's fps cap and the device's memory.
+     * Re-reads what sizes the pipeline: the selected stream rate and the device's memory.
      *
-     * Called from both session-start paths, which run under this object's monitor with the feed
-     * thread joined and the queue empty, so swapping the queue here cannot race a producer. A
-     * changed depth throws the pooled buffers away with the old queue, which is why pooledBytes is
-     * reset with it.
+     * Called while reserving a new owner under the decoder monitor, after the previous owner's
+     * physical retirement. Swapping the empty queue cannot race an old producer. A changed depth
+     * throws the pooled buffers away with the old queue, which is why pooledBytes is reset with it.
      */
     private fun refreshPipelineSizing() {
         memoryReading = readMemory()
@@ -1359,11 +1724,11 @@ class VideoDecoder(
         minPooledFrameBytes = if (constrained) MIN_POOLED_FRAME_BYTES_CONSTRAINED else MIN_POOLED_FRAME_BYTES
         pooledByteBudget = if (constrained) CONSTRAINED_POOL_BUDGET_BYTES else Int.MAX_VALUE
 
-        val capacity = VideoFeedQueuePolicy.capacityFor(settings.fpsLimit)
+        val capacity = VideoFeedQueuePolicy.capacityFor(streamFps)
         if (capacity == frameQueueCapacity) return
         AppLog.i(
             "VideoDecoder: feed queue resized $frameQueueCapacity -> $capacity frames " +
-                "(${VideoFeedQueuePolicy.heldMsAt(settings.fpsLimit)}ms at ${settings.fpsLimit}fps)"
+                "(${VideoFeedQueuePolicy.heldMsAt(streamFps)}ms at ${streamFps}fps)"
         )
         frameQueueCapacity = capacity
         frameQueue = ArrayBlockingQueue<PendingFrame>(capacity)
@@ -1379,56 +1744,155 @@ class VideoDecoder(
         }
     }
 
-    private fun startBundledVideo(type: CodecType, width: Int, height: Int) {
+    private fun isCurrentStart(request: StartRequest): Boolean =
+        decoderGeneration == request.generation && nativeResources === request.resources
+
+    private fun failStart(request: StartRequest, reason: String) {
+        synchronized(this) {
+            if (!isCurrentStart(request)) return
+            // The same retirement path owns partial initialization; no native cleanup under
+            // the decoder monitor, and no retry until that cleanup really completes.
+            stop("restart: $reason")
+            if (mSurface?.isValid == true) scheduleRestart(reason)
+        }
+    }
+
+    private fun startBundledVideo(request: StartRequest) {
+        val type = request.type
         try {
-            val surface = mSurface ?: return
-            refreshPipelineSizing()
-            AppLog.i("Configuring bundled FFmpeg ${type.displayName} decoder for ${width}x$height")
+            val cachedSets: Array<ByteArray?>
+            val queue: ArrayBlockingQueue<PendingFrame>
+            val timing = synchronized(this) {
+                if (!isCurrentStart(request)) return
+                cachedSets = Array(parameterSets.lastIndex + 1) { parameterSets[it] }
+                queue = frameQueue
+                // Stop intentionally waiting before the last slot fills, not after input is lost.
+                // This owner shares one worker between native decode and presentation. Stop
+                // retires the timing it publishes here, so a revoked start cannot leave one behind.
+                newOutputTiming(allowRenderedFeedback = false, expediteWhenBacklogged = {
+                    running && decoderGeneration == request.generation && frameQueue === queue &&
+                        queue.remainingCapacity() <= 1
+                })
+            }
+            AppLog.i("Configuring bundled FFmpeg ${type.displayName} decoder for ${request.width}x${request.height}")
             val yuvFrameSink = softwareYuvFrameSink
             val decoder = FfmpegVideoDecoder(
                 codecType = type,
-                surface = if (yuvFrameSink == null) surface else null,
+                surface = if (yuvFrameSink == null) request.surface else null,
                 yuvFrameSink = yuvFrameSink,
-                width = width,
-                height = height
+                width = request.width,
+                height = request.height,
+                isCurrent = { decoderGeneration == request.generation },
+                beforeRender = FfmpegVideoDecoder.PresentationGate { pts ->
+                    timing.await(timing.deadline(pts))
+                    val deadline = timing.admit(platformTiming = false)
+                    val render = deadline != Long.MIN_VALUE
+                    timing.releasing(pts, deadline, render)
+                    render
+                }
             )
-            if (!decoder.start()) {
-                AppLog.e("Bundled FFmpeg ${type.displayName} decoder failed to initialize")
-                if (surface.isValid) scheduleRestart("bundled_video_start_failed")
-                return
-            }
-            softwareVideoDecoder = decoder
-            for (slot in 0..parameterSets.lastIndex) {
-                val data = parameterSets[slot] ?: continue
-                if (decoder.decode(data, 0, data.size) < 0) {
+            request.resources.software = decoder
+            if (!decoder.start()) throw IllegalStateException("bundled decoder failed to initialize")
+            for (data in cachedSets) {
+                if (request.generation != decoderGeneration) return
+                if (data != null && decoder.decode(data, 0, data.size) < 0) {
                     throw IllegalStateException("cached parameter sets rejected")
                 }
             }
-            currentCodecName = if (type == CodecType.H264) "ffmpeg-h264" else "ffmpeg-hevc"
-            running = true
-            startTime = System.nanoTime()
-            codecTypePinned = true
+            synchronized(this) {
+                if (!isCurrentStart(request)) return
+                softwareVideoDecoder = decoder
+                currentCodecName = if (type == CodecType.H264) "ffmpeg-h264" else "ffmpeg-hevc"
+                running = true
+                startTime = System.nanoTime()
+                codecTypePinned = true
+                val worker = Thread { softwareFeedThreadLoop(decoder, timing, request.generation, queue) }
+                    .apply { name = "VideoDecoder-Software" }
+                feedThread = worker
+                worker.start()
+            }
             AppLog.i("Bundled FFmpeg ${type.displayName} decoder initialized")
         } catch (e: Exception) {
             AppLog.e("Failed to start bundled FFmpeg ${type.displayName} decoder", e)
-            softwareVideoDecoder?.stop()
-            softwareVideoDecoder = null
-            running = false
-            if (mSurface == null || !mSurface!!.isValid) return
-            scheduleRestart("bundled_video_start_failed: ${e.message}")
+            failStart(request, "bundled_video_start_failed: ${e.message}")
+        }
+    }
+
+    /**
+     * FFmpeg pacing and borrowed-plane lifetime belong to this worker, never the reader.
+     * Retirement detaches identity immediately and interrupts this worker; native cleanup
+     * follows its last callback, and retirement waits for it before allocating a replacement.
+     */
+    private fun softwareFeedThreadLoop(decoder: FfmpegVideoDecoder, timing: GalVideoOutputTiming,
+                                       generation: Long, queue: ArrayBlockingQueue<PendingFrame>) {
+        val self = Thread.currentThread()
+        val events = OutputEvents("VideoDecoder.softwareFeedThreadLoop")
+        val isCurrent = { running && feedThread === self && decoderGeneration == generation }
+        var dimensionsAnnounced = false
+        try {
+            while (running && feedThread === self && decoderGeneration == generation) {
+                val frame = try { queue.poll(FEED_POLL_MS, TimeUnit.MILLISECONDS) }
+                    catch (_: InterruptedException) { break } ?: continue
+                try {
+                    if (frame.generation != generation || !running || feedThread !== self) continue
+                    val pts = frame.arrivalNanos / 1000L
+                    timing.register(pts, frame.sourceTimeUs, frame.receiverArrivalNs)
+                    val rendered = decoder.decode(frame.data, 0, frame.size, pts, frame.repairEligible)
+                    synchronized(outputPublicationLock) {
+                        if (running && feedThread === self && decoderGeneration == generation) {
+                            framesFed++
+                            if (rendered > 0) {
+                                onSoftwareFramesRendered(rendered, events, self, generation)
+                                if (decoder.outputWidth > 0 && decoder.outputHeight > 0 &&
+                                    (!dimensionsAnnounced || outputSize.width != decoder.outputWidth || outputSize.height != decoder.outputHeight)) {
+                                    updateDimensions(decoder.outputWidth, decoder.outputHeight)
+                                    events.callback(captureDimensionsNotification(outputSize.width, outputSize.height, self, software = true))
+                                    // A replacement must reannounce even if Stop retained the same
+                                    // dimensions and the old worker's UI notification was retired.
+                                    dimensionsAnnounced = true
+                                }
+                                if (decoder.keyframeRendered) {
+                                    recoveryContinuityLost = false
+                                    events.callback(onKeyframeObserved)
+                                }
+                            } else if (rendered < 0) scheduleRestart("software_video_error_$rendered")
+                        }
+                    }
+                    events.dispatch(isCurrent)
+                } catch (e: Exception) {
+                    synchronized(outputPublicationLock) {
+                        if (running && feedThread === self) scheduleRestart("software_video_output_exception")
+                    }
+                    AppLog.e("Bundled video output failed", e)
+                } finally { recycleFrame(frame) }
+            }
+        } finally {
+            decoder.stop()
         }
     }
 
 
-    private fun onSoftwareFramesRendered(renderedFrames: Int) {
+    private fun onSoftwareFramesRendered(renderedFrames: Int, events: OutputEvents, owner: Thread, generation: Long) {
         lastFrameRenderedMs = elapsedRealtime()
         renderedThisSession = true
         framesRenderedThisSession += renderedFrames
         if (!loggedFirstSoftwareFrame) {
             loggedFirstSoftwareFrame = true
-            AppLog.i("First bundled software ${currentCodecType.displayName} frame rendered")
+            events.info("First bundled software ${currentCodecType.displayName} frame rendered")
         }
-        onFirstFrameListener?.let { it(); onFirstFrameListener = null }
+        val expected = onFirstFrameListener
+        if (expected != null) events.callback {
+            // Like hardware output, claim only at guarded dispatch. Retirement between
+            // collection and dispatch must leave the listener for the replacement worker.
+            val claimed = synchronized(outputPublicationLock) {
+                if (running && feedThread === owner && decoderGeneration == generation &&
+                    onFirstFrameListener === expected) {
+                    onFirstFrameListener = null
+                    expected
+                } else null
+            }
+            claimed?.invoke()
+        }
 
         frameCount += renderedFrames
         // The bundled decoder has no output thread, so drive the throughput tick from here. It
@@ -1436,62 +1900,21 @@ class VideoDecoder(
         // on this path.
         framesRendered += renderedFrames
         framesPresented += renderedFrames
-        logThroughput()
+        logThroughput(info = { events.info(it) }, warn = { events.warn(it) })
         val now = System.currentTimeMillis()
         val elapsed = now - lastFpsLogTime
         if (elapsed >= 1000) {
             if (lastFpsLogTime != 0L) {
                 val fps = (frameCount * 1000 / elapsed).toInt()
-                onFpsChanged?.invoke(fps)
+                events.callback { onFpsChanged?.invoke(fps) }
             }
             frameCount = 0
             lastFpsLogTime = now
         }
     }
 
-    /**
-     * Walks the full access unit and exposes only parameter-set ranges, without copying picture data.
-     */
-    private inline fun forEachParameterSet(buffer: ByteArray, offset: Int, size: Int, type: CodecType, callback: (Int, Int, Int) -> Unit) {
-        var currentPos = offset
-        val limit = offset + size
-
-        while (currentPos < limit - 3) {
-            var nalStart = -1
-            var startCodeLen = 0
-
-            for (i in currentPos until limit - 3) {
-                if (buffer[i].toInt() == 0 && buffer[i+1].toInt() == 0) {
-                    if (buffer[i+2].toInt() == 0 && buffer[i+3].toInt() == 1) {
-                        nalStart = i; startCodeLen = 4; break
-                    } else if (buffer[i+2].toInt() == 1) {
-                        nalStart = i; startCodeLen = 3; break
-                    }
-                }
-            }
-
-            if (nalStart != -1) {
-                var nalEnd = limit
-                for (j in (nalStart + startCodeLen) until limit - 3) {
-                    if (buffer[j].toInt() == 0 && buffer[j+1].toInt() == 0 &&
-                        (buffer[j+2].toInt() == 1 || (buffer[j+2].toInt() == 0 && buffer[j+3].toInt() == 1))) {
-                        nalEnd = j; break
-                    }
-                }
-
-                val header = nalStart + startCodeLen
-                if (header < nalEnd) {
-                    val first = buffer[header].toInt() and 0xFF
-                    val kind = if (type == CodecType.H265) (first and 0x7E) shr 1 else first and 0x1F
-                    val parameterSet = if (type == CodecType.H265) kind in 32..34 else kind == 7 || kind == 8
-                    if (parameterSet) {
-                        callback(header, nalEnd - header, kind)
-                    }
-                }
-                currentPos = nalEnd
-            } else break
-        }
-    }
+    private fun isParameterSet(kind: Int, hevc: Boolean): Boolean =
+        if (hevc) kind in 32..34 else kind == 7 || kind == 8
 
 
     /**
@@ -1546,7 +1969,7 @@ class VideoDecoder(
     /**
      * Seeds initial configuration from an SPS; it does not identify the active picture's SPS.
      *
-     * H.265 had no parser at all, so `mWidth` stayed zero and every H.265 session configured its
+     * H.265 had no parser at all, so the width stayed zero and every H.265 session configured its
      * codec from `HeadUnitScreenConfig`'s negotiated size - which is what the phone was *asked* for,
      * not necessarily what it sent. That is what the "Fallback to negotiated dimensions" line reports,
      * and on an H.265 session it was reporting every time.
@@ -1565,26 +1988,38 @@ class VideoDecoder(
             AppLog.w("${type.settingsValue} SPS reported an implausible ${width}x$height - ignoring it")
             return
         }
-        if (mWidth == width && mHeight == height) return
+        val notification = synchronized(outputPublicationLock) {
+            if (!updateDimensions(width, height)) return
+            captureDimensionsNotification(width, height)
+        }
         val negotiated = "${HeadUnitScreenConfig.getNegotiatedWidth()}x${HeadUnitScreenConfig.getNegotiatedHeight()}"
         AppLog.i("${type.settingsValue} SPS parsed: ${width}x$height (negotiated $negotiated)")
-        mWidth = width
-        mHeight = height
-        dimensionsListener?.onVideoDimensionsChanged(mWidth, mHeight)
+        notification?.invoke()
     }
 
     /**
      * Extracts SPS/PPS/VPS data for the decoder configuration (CSD).
      */
-    private fun scanAndApplyConfig(buffer: ByteArray, offset: Int, size: Int, type: CodecType) {
-        forEachParameterSet(buffer, offset, size, type) { header, length, kind ->
+    private fun scanAndApplyConfig(buffer: ByteArray, offset: Int, size: Int, type: CodecType): Boolean {
+        val hevc = type == CodecType.H265
+        val retiring = pendingRetirements != 0
+        var hasPicture = false
+        ParameterSetScanner.forEachNal(buffer, offset, size, hevc) { header, length, kind ->
+            if (!isParameterSet(kind, hevc)) {
+                // Only the retirement path needs VCL evidence, not the bounded codec-flag guess.
+                if (retiring &&
+                    (if (hevc) length >= 2 && kind in 0..31 else kind in 1..5 || kind in 19..21)) {
+                    hasPicture = true
+                }
+                return@forEachNal
+            }
             val previous = parameterSets.latest(kind)
-            val data = parameterSets.store(buffer, header, length, type == CodecType.H265, kind)
-                ?: return@forEachParameterSet
+            val data = parameterSets.store(buffer, header, length, hevc, kind) ?: return@forEachNal
             if ((kind == 7 || kind == 33) && data !== previous) {
                 applyParameterSet(data, 4, type)
             }
         }
+        return hasPicture
     }
 
     /**
@@ -1595,12 +2030,9 @@ class VideoDecoder(
     private fun buildFormat(mimeType: String, width: Int, height: Int, bestCodec: String): MediaFormat {
         val format = MediaFormat.createVideoFormat(mimeType, width, height)
 
-        // Deliberately no KEY_FRAME_RATE / KEY_MAX_B_FRAMES here. The frame-rate keys are inert at
-        // best, because the only frame rate this class knows is settings.fpsLimit - the user's cap,
-        // not the rate the phone negotiated - and KEY_MAX_B_FRAMES is an encoder key.
-        //
-        // KEY_PRIORITY and KEY_OPERATING_RATE were removed from here for the same reason and it did
-        // not hold; they are on the ladder's optional rungs now. See DecoderConfigLadder.
+        // Frame pacing remains driven by local arrival PTS, not KEY_FRAME_RATE.
+        // KEY_MAX_B_FRAMES is an encoder key. Optional priority/operating-rate hints
+        // belong to DecoderConfigLadder, which uses the Start-selected stream rate.
 
         // Apply Codec Specific Data (CSD) from parsed SPS/PPS/VPS
         if (mimeType == CodecType.H265.mimeType) {
@@ -1679,44 +2111,44 @@ class VideoDecoder(
      *
      * A WARN here on a unit that reports melting is the thing that would settle it.
      */
-    private fun logDecoderCapability(codecName: String, mimeType: String, width: Int, height: Int) {
-        if (loggedDecoderCapability) return
-        loggedDecoderCapability = true
+    private fun logDecoderCapability(codecName: String, mimeType: String, width: Int, height: Int): DecoderCapabilityReport.Capability? {
         // Silent below Lollipop, as before: there is no capability API to ask, and a WARN every
         // session on a device that can never answer is noise rather than a finding.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return null
         try {
             // Held for the throughput line: when the codec turns out to be the bottleneck, what it
             // claimed beforehand is the other half of the finding.
             val capability = DecoderCapabilityReport.forCodec(
-                codecName, mimeType, width, height, settings.fpsLimit
+                codecName, mimeType, width, height, streamFps
             )
-            decoderCapability = capability
             if (capability == null) {
                 AppLog.w("Decoder $codecName reported no video capabilities for $mimeType")
-                return
+                return null
             }
             if (capability.adequate) {
                 AppLog.i("Decoder capability: $capability")
             } else {
                 AppLog.w("Decoder may not manage this stream: $capability")
             }
+            return capability
         } catch (e: Exception) {
             AppLog.w("Decoder capability check failed for $codecName: ${e.message}")
+            return null
         }
     }
 
     /**
      * Configures and starts the native MediaCodec.
      */
-    private fun start(mimeType: String, forceSoftware: Boolean, width: Int, height: Int) {
+    private fun start(request: StartRequest) {
+        val mimeType = request.type.mimeType
+        val width = request.width
+        val height = request.height
+        val resources = request.resources
         try {
-            refreshPipelineSizing()
-            startTime = System.nanoTime()
-            val bestCodec = findBestCodec(mimeType, !forceSoftware)
+            val bestCodec = findBestCodec(mimeType, !request.forceSoftware)
                 ?: throw IllegalStateException("No decoder available for $mimeType")
-            this.currentCodecName = bestCodec
-            logDecoderCapability(bestCodec, mimeType, width, height)
+            val capability = logDecoderCapability(bestCodec, mimeType, width, height)
 
             // Richest key set first, always ending in none. The last rung is exactly the format this
             // built before the ladder existed, so a component that rejects everything optional lands
@@ -1728,12 +2160,12 @@ class VideoDecoder(
                 // no longer disagree about what the component advertises.
                 // Unknown counts as not advertised, which routes to the vendor rung - the right
                 // answer for every device too old to have the official feature at all.
-                advertisesLowLatencyFeature = (decoderCapability?.lowLatency
+                advertisesLowLatencyFeature = (capability?.lowLatency
                     ?: DecoderCapabilityReport.advertisesLowLatency(bestCodec, mimeType)) == true,
                 lowLatencyRequested = settings.debugVideoLowLatency,
                 // The same rate the capability line was asked about, so a component that said it
                 // could sustain a rate is then asked to clock itself for it.
-                operatingRate = settings.fpsLimit,
+                operatingRate = streamFps,
             )
 
             var started = false
@@ -1743,14 +2175,19 @@ class VideoDecoder(
                 // instance - and the old one has to be released rather than dropped, because on head
                 // units with a single hardware decoder instance every leaked one makes the next create
                 // fail until the process dies.
-                try { codec?.release() } catch (ignore: Exception) {}
-                codec = null
+                // This synchronous ladder runs on the transport/preflight thread, outside both
+                // lifecycle monitors. Retirement waits for it before touching this resource.
+                try { resources.codec?.release() } catch (_: Exception) {}
+                resources.codec = null
+                if (request.generation != decoderGeneration) return
+                if (!request.surface.isValid) throw IllegalStateException("Surface not valid")
 
-                if (mSurface?.isValid != true) throw IllegalStateException("Surface not valid")
-
-                codec = MediaCodec.createByCodecName(bestCodec)
-                codecBufferInfo = MediaCodec.BufferInfo()
-                val format = buildFormat(mimeType, width, height, bestCodec)
+                val candidate = MediaCodec.createByCodecName(bestCodec)
+                resources.codec = candidate
+                val format = synchronized(this) {
+                    if (!isCurrentStart(request)) return
+                    buildFormat(mimeType, width, height, bestCodec)
+                }
                 for ((key, value) in tier.integerKeys) format.setInteger(key, value)
 
                 val keyDetail = if (tier.integerKeys.isEmpty()) "" else " ${tier.integerKeys.keys}"
@@ -1760,9 +2197,11 @@ class VideoDecoder(
                         "queue=$frameQueueCapacity frames, optionalKeys=${tier.label}$keyDetail"
                 )
                 try {
-                    codec?.configure(format, mSurface, null, 0)
-                    try { codec?.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT) } catch (e: Exception) {}
-                    codec?.start()
+                    candidate.configure(format, request.surface, null, 0)
+                    if (request.generation != decoderGeneration) return
+                    try { candidate.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT) } catch (e: Exception) {}
+                    if (request.generation != decoderGeneration) return
+                    candidate.start()
                     started = true
                     if (attempt > 0) {
                         AppLog.w("Decoder accepted the format only with optionalKeys=${tier.label}")
@@ -1774,12 +2213,9 @@ class VideoDecoder(
                     // as one, and on a shutdown race that WARN was the only "rejected" line in a
                     // reporter's whole capture - so the one piece of evidence about a vendor key
                     // that a reader would find said the opposite of what the other configures said.
-                    // Releasing here because the loop only releases at the top of the next rung, and
-                    // a unit with one hardware decoder instance fails every later create if this
-                    // one leaks.
-                    if (mSurface?.isValid != true) {
-                        try { codec?.release() } catch (ignore: Exception) {}
-                        codec = null
+                    // Partial initialization is still owned, including when the surface dies.
+                    // The common retirement path releases the final rung off-thread.
+                    if (!request.surface.isValid || request.generation != decoderGeneration) {
                         AppLog.w(
                             "Decoder configure abandoned: the surface went away mid-configure. " +
                                 "This is not a rejection of optionalKeys=${tier.label}."
@@ -1793,39 +2229,46 @@ class VideoDecoder(
                 throw lastFailure ?: IllegalStateException("Decoder configure failed for $bestCodec")
             }
 
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
-                @Suppress("DEPRECATION") inputBuffers = codec?.inputBuffers
+            val candidate = checkNotNull(resources.codec)
+            @Suppress("DEPRECATION")
+            val buffers = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) candidate.inputBuffers else null
+            synchronized(this) {
+                if (!isCurrentStart(request)) return
+                codec = candidate
+                codecBufferInfo = MediaCodec.BufferInfo()
+                inputBuffers = buffers
+                currentCodecName = bestCodec
+                decoderCapability = capability
+                startTime = System.nanoTime()
+                running = true
+                val timing = newOutputTiming()
+                if (Build.VERSION.SDK_INT >= 23 && surfaceKind == VideoSurfaceKind.DIRECT_DISPLAY && presentationController != null)
+                    VideoRenderedFeedbackApi23.install(candidate, timing)
+                clearFrameQueue()
+                val newOutputThread = Thread {
+                    setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+                    LegacyOptimizer.setHighPriority()
+                    outputThreadLoop()
+                }.apply { name = "VideoDecoder-Output" }
+                synchronized(outputPublicationLock) { outputThread = newOutputThread }
+                newOutputThread.start()
+                // Published before start(): the loop's guard reads this field to prove its own
+                // identity, and a thread that starts before the assignment lands can read the null a
+                // prior stop() left and exit at birth - after which every frame queues into a feed
+                // queue nobody drains.
+                val newFeedThread = Thread {
+                    setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+                    feedThreadLoop()
+                }.apply { name = "VideoDecoder-Feed" }
+                feedThread = newFeedThread
+                newFeedThread.start()
+
+                codecTypePinned = true
             }
-
-            running = true
-            clearFrameQueue()
-            val newOutputThread = Thread {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
-                LegacyOptimizer.setHighPriority()
-                outputThreadLoop()
-            }.apply { name = "VideoDecoder-Output" }
-            synchronized(outputPublicationLock) { outputThread = newOutputThread }
-            newOutputThread.start()
-            // Published before start(): the loop's guard reads this field to prove its own
-            // identity, and a thread that starts before the assignment lands can read the null a
-            // prior stop() left and exit at birth - after which every frame queues into a feed
-            // queue nobody drains.
-            val newFeedThread = Thread {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
-                feedThreadLoop()
-            }.apply { name = "VideoDecoder-Feed" }
-            feedThread = newFeedThread
-            newFeedThread.start()
-
-            codecTypePinned = true
             AppLog.i("Codec initialized: $bestCodec")
         } catch (e: Exception) {
             AppLog.e("Failed to start decoder", e)
-            // Release, not just null: a component created but never released survives the
-            // reference drop, and on head units with a single hardware decoder instance each
-            // leaked one makes every later create fail until the process dies.
-            try { codec?.release() } catch (ignore: Exception) {}
-            codec = null; running = false
+            // Retain partial initialization until the common retirement worker disposes it.
             // The surface died between decode()'s validity check and this configure - the framework
             // tears it down on the main thread and no lock of ours covers that window. Restarting
             // would only fail here again, and every attempt reaches onDecoderError, which asks the
@@ -1836,11 +2279,7 @@ class VideoDecoder(
             // So do not schedule anything. decode()'s own surface guard idles this path until
             // setSurface() arrives with a replacement, which rebuilds from there - the same route
             // every ordinary surface swap already takes.
-            if (mSurface?.isValid != true) {
-                AppLog.w("Decoder start aborted: the surface went away mid-configure. Waiting for a new one.")
-                return
-            }
-            scheduleRestart("decoder_start_failed: ${e.message}")
+            failStart(request, "decoder_start_failed: ${e.message}")
         }
     }
 
@@ -1852,14 +2291,14 @@ class VideoDecoder(
      * real change in what reaches the component and it was previously invisible: three lines a
      * session make it a fact in the capture instead of an argument about the code.
      */
-    private fun reportContentOnce(content: CodecConfigScanner.Content) {
+    private fun reportContentOnce(content: CodecConfigScanner.Content, events: OutputEvents) {
         if (!loggedContentKinds.add(content)) return
         val consequence = when (content) {
             CodecConfigScanner.Content.PARAMETER_SETS_ONLY -> "flagged to the codec as configuration"
             CodecConfigScanner.Content.PARAMETER_SETS_WITH_PICTURE -> "carries a picture too, so not flagged"
             CodecConfigScanner.Content.NO_PARAMETER_SETS -> "an ordinary frame"
         }
-        AppLog.i("VideoDecoder: access unit classified $content - $consequence (first this session)")
+        events.info("VideoDecoder: access unit classified $content - $consequence (first this session)")
     }
 
     /**
@@ -1867,18 +2306,19 @@ class VideoDecoder(
      *
      * Diagnostic only - see [ParameterSetTracker] for why nothing here writes to the stored CSD or
      * the configured size. Runs only on units the config scanner says carry parameter sets, which is
-     * keyframes and config messages; [forEachParameterSet] never copies their picture payload.
+     * keyframes and config messages; [ParameterSetScanner.forEachNal] never copies their picture payload.
      */
-    private fun trackParameterSets(data: ByteArray, offset: Int, size: Int) {
+    private fun trackParameterSets(data: ByteArray, offset: Int, size: Int, events: OutputEvents) {
         val hevc = currentCodecType == CodecType.H265
         var spsOffset = -1
         var spsLength = 0
-        forEachParameterSet(data, offset, size, currentCodecType) { header, length, nalKind ->
+        ParameterSetScanner.forEachNal(data, offset, size, hevc) { header, length, nalKind ->
+            if (!isParameterSet(nalKind, hevc)) return@forEachNal
             val kind = when (nalKind) {
                 32 -> ParameterSetTracker.Kind.VPS
                 7, 33 -> ParameterSetTracker.Kind.SPS
                 8, 34 -> ParameterSetTracker.Kind.PPS
-                else -> return@forEachParameterSet
+                else -> return@forEachNal
             }
             parameterSetTracker.offer(kind, data, header, length)
             if (kind == ParameterSetTracker.Kind.SPS) {
@@ -1890,7 +2330,7 @@ class VideoDecoder(
         val change = parameterSetTracker.takeChange() ?: return
         val kinds = change.kinds.joinToString(" ")
         val sizeNote = if (spsOffset >= 0) describeSizeChange(data, spsOffset, spsLength, hevc) else "size unread"
-        AppLog.w(
+        events.warn(
             "VideoDecoder: parameter sets changed mid-session ($kinds, $sizeNote) - change #${change.ordinal}"
         )
     }
@@ -1913,10 +2353,11 @@ class VideoDecoder(
             height = parsed.height
         }
         if (width <= 0 || height <= 0) return "size unparsed"
-        return if (width == mWidth && height == mHeight) {
+        val dimensions = videoSize
+        return if (width == dimensions.width && height == dimensions.height) {
             "size unchanged ${width}x$height"
         } else {
-            "size ${mWidth}x$mHeight -> ${width}x$height"
+            "size ${dimensions.width}x${dimensions.height} -> ${width}x$height"
         }
     }
 
@@ -1928,10 +2369,10 @@ class VideoDecoder(
         /** No free input buffer inside the patience window; nothing was queued. */
         NO_INPUT_BUFFER,
 
-        /** Frame exceeds the codec's input buffer; dropped and accounted for inside. */
+        /** Frame exceeds the codec's input buffer; the caller records the dropped reference. */
         DROPPED_TOO_LARGE,
 
-        /** The codec threw mid-feed; the frame is lost and the dequeued buffer was handed back. */
+        /** The codec threw mid-feed; return any held slot, or request restart if return also fails. */
         ERROR,
     }
 
@@ -1943,146 +2384,147 @@ class VideoDecoder(
      * the codec as a frame of its own and corrupts the picture as surely as the loss it was
      * trying to avoid - that is what the old truncate-and-feed path did.
      */
-    private fun feedInputBuffer(buffer: ByteBuffer, arrivalNanos: Long): FeedResult {
-        val currentCodec = codec ?: return FeedResult.NO_INPUT_BUFFER
-        // Snapshot with the codec: stop() nulls the field, and a pre-API 21 buffer must be this codec's.
-        @Suppress("DEPRECATION") val currentInputBuffers = inputBuffers
-        // Outside the try so the catch can hand a dequeued buffer back, and so it can tell a
-        // throw before queueInputBuffer from one after it - the frame's fate differs.
+    private fun feedInputBuffer(
+        owner: FeedOwner, events: OutputEvents, buffer: ByteBuffer, arrivalNanos: Long,
+        sourceTimeUs: Long, receiverArrivalNs: Long, repairEligible: Boolean
+    ): FeedResult {
+        // Capture the codec and its legacy input-buffer array together in FeedOwner. A late native
+        // completion must never switch to the replacement codec's buffers or timestamp origin.
+        val currentCodec = owner.codec
+        // Keep these outside try: catch must distinguish a dequeued slot from accepted input.
         var inputIndex = -1
         var queued = false
+        var keyframeToken = 0L
+        var timingPts = Long.MIN_VALUE
         try {
-            // ~300ms of patience. Anything much shorter gives up while the codec is merely busy:
-            // at 30ms this reported a full input queue within a second of every decoder start,
-            // before the component had drained its first buffers, on hardware that then went on to
-            // decode at full rate.
+            // ~300ms of patience. A much shorter budget used to report a full queue within a second
+            // of startup on hardware that subsequently decoded at full rate; busy is not wedged.
+            // Time the entire dequeue sequence, including the first blocking call, not just retries.
             //
-            // The whole dequeue is timed, not just the retries: the first call blocks for up to
-            // TIMEOUT_US on its own, and what holds up audio behind us is the total.
-            //
-            // running is checked every iteration because interrupt() cannot abort a MediaCodec
-            // call: stop() clears running before it joins this thread, so checking it here bounds
-            // the time a stopping decoder waits on us to one dequeue rather than the full budget -
-            // which is what lets stop()'s join reliably win before it releases the codec.
+            // interrupt() cannot abort a native MediaCodec call. Check worker ownership on every
+            // iteration so shutdown waits for at most the current dequeue, not the remaining budget.
+            // A vendor call can still overrun the join; publication checks exclude its late result.
             val waitStart = elapsedRealtime()
-            while (running && elapsedRealtime() - waitStart < VideoFeedQueuePolicy.INPUT_DEQUEUE_PATIENCE_MS) {
+            while (isCurrentFeed(owner) &&
+                elapsedRealtime() - waitStart < VideoFeedQueuePolicy.INPUT_DEQUEUE_PATIENCE_MS) {
                 inputIndex = currentCodec.dequeueInputBuffer(TIMEOUT_US)
-                if (inputIndex >= 0) break
-                if (decoderNeedsRestart) break
+                if (inputIndex >= 0 || decoderNeedsRestart) break
             }
-            inputWaitMs += elapsedRealtime() - waitStart
-
-            if (inputIndex < 0) {
-                // Silent here on purpose. A wait cut short by a teardown is ordinary and the frame
-                // is moot, so "full" would blame the codec on every stop; and the caller reports the
-                // genuine case through logFeedDrop, which throttles it. Printing at ERROR here as
-                // well doubled the per-frame logging cost of a saturated link for no information.
-                return FeedResult.NO_INPUT_BUFFER
-            }
-
-            // The output thread may have declared this codec dead while the dequeue ran.
-            if (decoderNeedsRestart) return FeedResult.NO_INPUT_BUFFER
+            publishFeed(owner) { inputWaitMs += elapsedRealtime() - waitStart }
+                ?: return FeedResult.NO_INPUT_BUFFER
+            // The caller throttles genuine saturation reports. A retired worker or an already
+            // requested restart must not produce a second "input full" diagnostic for the same event.
+            if (inputIndex < 0 || decoderNeedsRestart) return FeedResult.NO_INPUT_BUFFER
             val inputBuffer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 currentCodec.getInputBuffer(inputIndex)
             } else {
-                currentInputBuffers?.get(inputIndex)
+                owner.inputBuffers?.get(inputIndex)
             }
-
+            if (!isCurrentFeed(owner)) return FeedResult.NO_INPUT_BUFFER
             if (inputBuffer == null) {
-                // Rare (a codec mid-flush can answer null), but the index is dequeued and must go
-                // back or the pool is one buffer shallower for the rest of the codec's life.
+                // A component can return a null view during a flush. The index was still acquired:
+                // return it empty or the codec's available input pool becomes one slot shallower.
                 currentCodec.queueInputBuffer(inputIndex, 0, 0, 0, 0)
                 return FeedResult.NO_INPUT_BUFFER
             }
             inputBuffer.clear()
-
             val capacity = inputBuffer.capacity()
-            if (!loggedInputBufferCapacity) {
-                loggedInputBufferCapacity = true
-                AppLog.i(
-                    "Codec input buffer: requested ${requestedMaxInputSize / 1024}KB, " +
-                        "got ${capacity / 1024}KB per buffer"
-                )
-            }
-
             val content = if (buffer.hasArray()) {
                 CodecConfigScanner.classify(
-                    buffer.array(), buffer.position(), buffer.remaining(), currentCodecType == CodecType.H265
+                    buffer.array(), buffer.arrayOffset() + buffer.position(), buffer.remaining(), owner.type == CodecType.H265
                 )
-            } else {
-                CodecConfigScanner.Content.NO_PARAMETER_SETS
-            }
-            reportContentOnce(content)
-            if (content != CodecConfigScanner.Content.NO_PARAMETER_SETS && buffer.hasArray()) {
-                trackParameterSets(buffer.array(), buffer.position(), buffer.remaining())
-            }
-            val isKeyframe = buffer.hasArray() && VideoKeyframeScanner.containsKeyframe(
-                buffer.array(), buffer.position(), buffer.remaining(), currentCodecType == CodecType.H265
+            } else CodecConfigScanner.Content.NO_PARAMETER_SETS
+            val isKeyframe = repairEligible && buffer.hasArray() && VideoKeyframeScanner.containsKeyframe(
+                buffer.array(), buffer.arrayOffset() + buffer.position(), buffer.remaining(), owner.type == CodecType.H265
             )
-            // BUFFER_FLAG_CODEC_CONFIG says the buffer is codec-specific data and nothing else, so a
-            // component may consume it and produce no output. Set it only for a unit that really is
-            // only parameter sets: on a keyframe that leads with SPS/PPS and continues into its IDR
-            // slice, this flag risks the slice - and with it the repair the keyframe was for.
+            publishFeed(owner) {
+                if (!loggedInputBufferCapacity) {
+                    loggedInputBufferCapacity = true
+                    events.info("Codec input buffer: requested ${requestedMaxInputSize / 1024}KB, " +
+                        "got ${capacity / 1024}KB per buffer")
+                }
+                reportContentOnce(content, events)
+                if (content != CodecConfigScanner.Content.NO_PARAMETER_SETS && buffer.hasArray()) {
+                    trackParameterSets(buffer.array(), buffer.arrayOffset() + buffer.position(), buffer.remaining(), events)
+                }
+            } ?: return FeedResult.NO_INPUT_BUFFER
+            // BUFFER_FLAG_CODEC_CONFIG marks configuration rather than picture data. A component
+            // may consume it without producing output, so SPS/PPS followed by an IDR slice must
+            // remain ordinary input; flagging the whole unit risks losing the repair picture.
             //
-            // Chipset name no longer decides this. The three families that were listed here
-            // (Rockchip, Allwinner, Telechips) were the only ones that flagged config mid-stream at
-            // all, and they were also the only ones that could flag a fused keyframe as
-            // configuration, because the old check read the first NAL and answered for the whole
-            // unit. Getting the classification right makes the list unnecessary in both directions:
-            // every device now gets the flag on genuine config, which Moonlight's errata says some
-            // decoders crash without, and no device gets it on a picture.
+            // Classification, not chipset name, decides this. The old Rockchip/Allwinner/Telechips
+            // allowlist flagged mid-stream config but could also flag a fused keyframe because it
+            // only checked the first NAL. Inspecting the whole unit preserves genuine configuration
+            // delivery on all devices without misclassifying pictures on the formerly listed ones.
             val flags = if (content == CodecConfigScanner.Content.PARAMETER_SETS_ONLY) {
                 MediaCodec.BUFFER_FLAG_CODEC_CONFIG
             } else 0
-
             if (buffer.remaining() > capacity) {
-                // Handled here rather than in the caller because this is the only place the real
-                // buffer capacity is known - codecs are free to allocate more or less than the
-                // KEY_MAX_INPUT_SIZE the format asked for. The dequeued buffer goes straight back
-                // empty so the codec's pool is not depleted by the drop.
-                AppLog.w("Frame larger than the codec input buffer: ${buffer.remaining()} > $capacity bytes. Dropping frame.")
-                currentCodec.queueInputBuffer(inputIndex, 0, 0, 0, 0)
-                notifyFrameDropped()
+                // Check the actual component buffer, not KEY_MAX_INPUT_SIZE: the codec may allocate
+                // less than requested. Return this acquired slot empty instead of truncating a frame
+                // or depleting the codec's pool. The caller records the lost reference frame.
+                events.warn("Frame larger than the codec input buffer: ${buffer.remaining()} > $capacity bytes. Dropping frame.")
+                if (isCurrentFeed(owner)) currentCodec.queueInputBuffer(inputIndex, 0, 0, 0, 0)
                 return FeedResult.DROPPED_TOO_LARGE
             }
-
             inputBuffer.put(buffer)
             inputBuffer.flip()
-
-            val pts = ((if (arrivalNanos > 0L) arrivalNanos else System.nanoTime()) - startTime) / 1000
-
+            val pts = ((if (arrivalNanos > 0L) arrivalNanos else System.nanoTime()) - owner.startTime) / 1000
+            publishFeed(owner) {
+                if (isKeyframe) keyframeToken = keyframeRepair.beginKeyframe(pts)
+                owner.timing?.register(pts, sourceTimeUs, receiverArrivalNs)
+                sourceCadence.register(pts, sourceTimeUs)
+                timingPts = pts
+            } ?: return FeedResult.NO_INPUT_BUFFER
+            // Output may already be released before this call returns. Reserve first, but do not
+            // let provisional output acknowledge a keyframe whose input ultimately throws.
             currentCodec.queueInputBuffer(inputIndex, 0, inputBuffer.limit(), pts, flags)
             queued = true
-            if (isKeyframe) {
-                // Fed, not yet repaired. The picture counts as repaired at the output side, where
-                // a keyframe that arrived holed is told apart from one that decodes.
-                keyframeRepair.onKeyframeFed(pts)
-                lastKeyframeFedMs = elapsedRealtime()
-                AppLog.i("VideoDecoder: keyframe reached the codec (${inputBuffer.limit()} bytes)")
+            publishFeed(owner) {
+                if (isKeyframe) {
+                    keyframeRepair.commitKeyframe(keyframeToken)
+                    lastKeyframeFedMs = elapsedRealtime()
+                    events.info("VideoDecoder: keyframe reached the codec (${inputBuffer.limit()} bytes)")
+                }
             }
             return FeedResult.FED
         } catch (e: Exception) {
             if (queued) {
-                // The frame reached the codec; only the bookkeeping after the queue failed. Calling
-                // it anything but fed would report a frame the codec holds as shed and spend a
-                // keyframe request on a picture that is not broken.
+                // The codec already accepted the frame; only later bookkeeping failed. Reporting a
+                // drop here would request repair for input that is still owned by the codec.
                 AppLog.e("Error after feeding input buffer", e)
                 return FeedResult.FED
             }
-            if (inputIndex >= 0) {
-                // Hand the dequeued buffer back empty, or the codec's input pool is permanently one
-                // buffer shallower per throw - enough of these and every later feed times out with
-                // NO_INPUT_BUFFER, which the stall watchdog then answers with a rebuild the codec
-                // never earned.
+            publishFeed(owner) { keyframeRepair.cancelKeyframe(keyframeToken) }
+            if (timingPts != Long.MIN_VALUE) owner.timing?.discardInput(timingPts)
+            if (inputIndex >= 0 && isCurrentFeed(owner)) {
+                // A failed feed does not necessarily return its acquired slot. Return it empty;
+                // repeated forgotten slots would otherwise look like permanent input starvation.
+                // If this return fails too, let the existing restart path retire the uncertain pool.
                 try {
                     currentCodec.queueInputBuffer(inputIndex, 0, 0, 0, 0)
                 } catch (returnError: Exception) {
+                    publishFeed(owner) { scheduleRestart("input_buffer_return_failed") }
                     AppLog.e("Could not return the input buffer after a failed feed", returnError)
                 }
             }
             AppLog.e("Error feeding input buffer", e)
             return FeedResult.ERROR
         }
+    }
+
+    private fun reportKeyframeRepair(events: OutputEvents) {
+        recoveryContinuityLost = false
+        if (keyframeRepair.timestampsUnusable && !loggedUnusableOutputTimestamps) {
+            loggedUnusableOutputTimestamps = true
+            events.warn(
+                "$currentCodecName never carries a keyframe's timestamp through to its " +
+                    "output, so a repaired picture is read from frames arriving rather " +
+                    "than from the frame that repaired it."
+            )
+        }
+        events.info("VideoDecoder: keyframe decoded - the picture is repaired")
+        events.callback(onKeyframeObserved)
     }
 
     /**
@@ -2103,9 +2545,8 @@ class VideoDecoder(
      * `rendered` against `fed` to judge the codec, and `presented` against nothing else at all when
      * the complaint is that the picture is not smooth.
      *
-     * Called from the output thread on every loop iteration. That loop turns over at least every
-     * 10ms (dequeueOutputBuffer's timeout) whether or not a frame came out, so the tick still
-     * fires while nothing is rendering - which is the case most worth reporting.
+     * Called on every output-loop iteration, including bounded dequeue timeouts while the phone
+     * is idle or the codec has stopped producing frames.
      */
     private fun logThroughput(
         info: (String) -> Unit = { AppLog.i(it) },
@@ -2148,7 +2589,8 @@ class VideoDecoder(
                 "fed=$fed (${fedFps}fps), dropped=$dropped, skipped=$skipped, " +
                 "concealed=$concealed, inputWait=${inputWait}ms, enqueueWait=${enqueueWait}ms, " +
                 "codec=$currentCodecName, presented=$presented (${presentedFps}fps)" +
-                (if (latency == null) "" else ", $latency")
+                (if (latency == null) "" else ", $latency") +
+                (sourceCadence.takeStats()?.let { ", $it" } ?: "")
         )
         reportBackpressure(elapsed, inputWait, dropped, warn)
     }
@@ -2175,10 +2617,11 @@ class VideoDecoder(
         val claim = decoderCapability?.let {
             if (it.adequate) " It claimed it could: $it" else " It said it might not: $it"
         } ?: ""
+        val dimensions = videoSize
         warn(
             "VideoDecoder: the codec is the bottleneck - $backpressureWindows windows shed frames " +
                 "while waiting >=${VideoBackpressurePolicy.WAIT_PERCENT}% of the window for an input " +
-                "buffer (${mWidth}x$mHeight@${settings.fpsLimit} on $currentCodecName). The negotiated " +
+                "buffer (${dimensions.width}x${dimensions.height}@$streamFps on $currentCodecName). The negotiated " +
                 "size and rate are more than this decoder is keeping up with.$claim"
         )
     }
@@ -2211,10 +2654,13 @@ class VideoDecoder(
         val self = Thread.currentThread()
         val currentCodec = codec ?: return
         val bufferInfo = codecBufferInfo ?: return
+        val timing = outputTiming
+        val platformTiming = surfaceKind.usesPlatformTiming(Build.VERSION.SDK_INT)
         // Scratch belongs to this worker, not the decoder instance. A retired worker may
         // still return from a native call while its replacement is collecting output; sharing
         // indices would let one worker release the other's buffers against the wrong codec.
         val readyIndices = IntArray(MAX_CATCHUP_SKIPS + 2)
+        val readyTimestamps = LongArray(readyIndices.size)
         val events = OutputEvents()
         val info: (String) -> Unit = { events.info(it, "VideoDecoder.logThroughput") }
         val warn: (String) -> Unit = { events.warn(it, "VideoDecoder.logThroughput") }
@@ -2226,10 +2672,14 @@ class VideoDecoder(
         // A vendor dequeue may outlive stop's join budget. It must never consume a newer
         // codec after that replacement sets running=true again.
         outputLoop@ while (running && outputThread === self) {
+            var readyCount = 0
+            var releasedCount = 0
             try {
-                val outputIndex = currentCodec.dequeueOutputBuffer(bufferInfo, 10000L)
+                val outputIndex = currentCodec.dequeueOutputBuffer(bufferInfo, OUTPUT_TIMEOUT_US)
                 if (!running || outputThread !== self) break
                 if (outputIndex >= 0) {
+                    readyIndices[readyCount] = outputIndex
+                    readyTimestamps[readyCount++] = bufferInfo.presentationTimeUs
                     // The codec produced output, whatever the screen ends up showing. This is the
                     // stall watchdog's clock and it is deliberately not the render stamp: the two
                     // were the same fact only while every dequeued buffer was also displayed, and
@@ -2245,8 +2695,8 @@ class VideoDecoder(
                             (System.nanoTime() - startTime) / 1000 - bufferInfo.presentationTimeUs
                         )
                     } ?: break
-                    // Catch up to the newest ready frame instead of replaying the backlog. A link
-                    // that goes quiet for a few hundred milliseconds delivers what it owed in one
+                    // Without explicit timing, catch up to the newest ready frame instead of
+                    // replaying backlog. A silent link can deliver what it owed in one
                     // burst; showing every frame of it walks the picture forward in slow motion and
                     // never closes the gap against audio, which does not queue the same way. These
                     // frames are already decoded, so discarding them costs no reference data and
@@ -2261,15 +2711,16 @@ class VideoDecoder(
                     // until a third frame is ready: at depth two both are rendered back to back
                     // and the display shows whichever it can, and only a genuine burst - the one
                     // that arrives after silence, dozens deep - reaches the discard path.
-                    readyIndices[0] = outputIndex
-                    var readyCount = 1
+                    // With presentation timing enabled, this only collects a bounded batch:
+                    // each deadline below decides whether to wait, submit, or drop the frame.
                     var passes = 0
                     while (readyCount <= MAX_CATCHUP_SKIPS && passes < MAX_CATCHUP_SKIPS * 2) {
                         passes++
                         val readyIndex = currentCodec.dequeueOutputBuffer(bufferInfo, 0L)
                         if (!running || outputThread !== self) break
                         if (readyIndex >= 0) {
-                            readyIndices[readyCount++] = readyIndex
+                            readyIndices[readyCount] = readyIndex
+                            readyTimestamps[readyCount++] = bufferInfo.presentationTimeUs
                         } else if (readyIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                             handleOutputFormatChange(currentCodec, currentCodec.outputFormat)
                         } else {
@@ -2277,125 +2728,129 @@ class VideoDecoder(
                         }
                     }
 
-                    val renderIndex = readyIndices[readyCount - 1]
                     if (!running || outputThread !== self) break
 
-                    // The repair question is answered before anything is released, because whether
-                    // this pass's frame repaired the picture decides whether it is shown at all.
-                    // bufferInfo carries the last successful dequeue, which is renderIndex. The
-                    // frames released ahead of it in this pass decoded earlier and so have smaller
-                    // timestamps, and the ones the catch-up branch discarded decoded too - so this
-                    // one stamp answers for the whole pass either way.
-                    var repaired = false
-                    var outcome = CorruptionConcealmentPolicy.Outcome.SHOW
+                    // Keep candidate ownership fixed across native releases. Recapturing after a
+                    // release could credit a newer input that was reserved while it blocked.
+                    var repairToken = 0L
+                    var acceptedRepairToken = 0L
+                    var reportedStamp = 0L
                     publishOutput(self) {
-                        repaired = keyframeRepair.onFrameRendered(bufferInfo.presentationTimeUs)
-                        // The report is consumed whatever the outcome is. One answered with SHOW while
-                        // the policy is disarmed must not linger, or it would reopen a window against a
-                        // stale fault the moment the next keyframe re-arms.
-                        val reportedStamp = corruptionReportedMs
-                        val reported = reportedStamp > consumedCorruptionMs
-                        if (reported) consumedCorruptionMs = reportedStamp
-                        val passNow = elapsedRealtime()
-                        outcome = CorruptionConcealmentPolicy.next(
-                            passNow,
-                            concealState,
-                            concealWindowOpenedMs,
-                            corruptionReported = reported,
-                            keyframeRepaired = repaired,
-                            sessionHasRendered = renderedThisSession,
-                        )
-                        applyConcealmentTransition(outcome, passNow, concealmentWarning)
-
+                        repairToken = keyframeRepair.outputToken()
+                        acceptedRepairToken = keyframeRepair.acceptedOutputToken()
+                        reportedStamp = corruptionReportedMs
                     } ?: break
-                    events.dispatch(isCurrent)
 
-                    var alsoRendered = 0
-                    if (!outcome.renders) {
-                        // The whole pass is withheld; the surface keeps the last good frame. These
-                        // buffers are decoded first, so the codec's reference state stays current -
-                        // the feed is never gated, only what the screen shows.
-                        for (i in 0 until readyCount - 1) {
-                            currentCodec.releaseOutputBuffer(readyIndices[i], false)
-                            if (!running || outputThread !== self) break@outputLoop
+                    var presented = false
+                    var queuedFirstFrameListener: (() -> Unit)? = null
+                    for (i in 0 until readyCount) {
+                        val outputPts = readyTimestamps[i]
+                        var repairEligible = false
+                        // A later repair picture must not authorize an earlier damaged one.
+                        // Preview per slot; only a successful release supplies actual proof.
+                        val outcome = publishOutput(self) {
+                            repairEligible = keyframeRepair.canRepair(
+                                repairToken, acceptedRepairToken, outputPts, countOutput = i == 0
+                            )
+                            CorruptionConcealmentPolicy.next(
+                                elapsedRealtime(), concealState, concealWindowOpenedMs,
+                                corruptionReported = reportedStamp > consumedCorruptionMs,
+                                keyframeRepaired = repairEligible,
+                                sessionHasRendered = renderedThisSession,
+                            )
+                        } ?: break@outputLoop
+                        // Intentional timing buffers are not evidence of backlog. With timing
+                        // active, the controller's deadline/drop decision owns lateness.
+                        var render = outcome.renders &&
+                            (timing?.controlsPresentation() == true || readyCount <= 2 || i == readyCount - 1)
+                        var deadline = timing?.deadline(outputPts) ?: 0L
+                        val hasReplacement = i + 1 < readyCount && readyTimestamps[i + 1] > outputPts
+                        // Texture/ImageReader targets do not promise to honor buffer timestamps.
+                        // Pace availability on this cancellable output worker on every API level.
+                        if (render && !platformTiming) deadline = timing?.await(deadline) ?: deadline
+                        if (render && hasReplacement && deadline == Long.MIN_VALUE && repairEligible) {
+                            deadline = timing?.repairDeadline(repairToken) ?: deadline
                         }
-                    } else if (readyCount > 2) {
-                        for (i in 0 until readyCount - 1) {
-                            currentCodec.releaseOutputBuffer(readyIndices[i], false)
-                            if (!running || outputThread !== self) break@outputLoop
+                        if (!running || outputThread !== self) break@outputLoop
+                        if (render) deadline = timing?.admit(platformTiming, hasReplacement) ?: deadline
+                        render = render && deadline != Long.MIN_VALUE
+                        if (render && deadline == 0L && platformTiming && timing?.controlsPresentation() != true) {
+                            deadline = sourceCadence.deadline(outputPts, System.nanoTime())
                         }
-                    } else {
-                        for (i in 0 until readyCount - 1) {
-                            currentCodec.releaseOutputBuffer(readyIndices[i], true)
-                            if (!running || outputThread !== self) break@outputLoop
-                            alsoRendered++
-                        }
-                    }
-                    currentCodec.releaseOutputBuffer(renderIndex, outcome.renders)
-                    // releaseOutputBuffer and listeners may block beyond stop's join budget.
-                    // Their eventual return is not output progress for a replacement decoder.
-                    if (!running || outputThread !== self) break
-                    publishOutput(self) {
-                        framesRendered += alsoRendered
-                        frameCount += alsoRendered
-                        framesRenderedThisSession += alsoRendered
-                        if (!outcome.renders) framesConcealed += (readyCount - 1).toLong()
-                        else if (readyCount > 2) framesSkippedAtRender += readyCount - 1
-                        consecutiveErrors = 0
-                        if (outcome.renders) {
-                            lastFrameRenderedMs = elapsedRealtime()
-                            renderedThisSession = true
-                            // repaired implies a rendering outcome (CLOSE_REPAIRED or REARM), so the
-                            // repair announcement cannot be lost to a concealed pass.
-                            if (repaired) {
-                                if (keyframeRepair.timestampsUnusable && !loggedUnusableOutputTimestamps) {
-                                    loggedUnusableOutputTimestamps = true
-                                    events.warn(
-                                        "$currentCodecName never carries a keyframe's timestamp through to its " +
-                                            "output, so a repaired picture is read from frames arriving rather " +
-                                            "than from the frame that repaired it."
+                        timing?.releasing(outputPts, deadline, render)
+                        // Only direct-display admission returns a future deadline.
+                        if (render && deadline != 0L && Build.VERSION.SDK_INT >= 21) {
+                            VideoTimedReleaseApi21.release(currentCodec, readyIndices[i], deadline)
+                        } else currentCodec.releaseOutputBuffer(readyIndices[i], render)
+                        releasedCount++
+                        // Each native completion is independent. A later failure must not erase
+                        // the picture, repair evidence or notification already delivered here.
+                        publishOutput(self) {
+                            galDecodedFrames++
+                            val now = if (i == 0 || render) elapsedRealtime() else 0L
+                            if (i == 0 || render) {
+                                // Intermediate discarded slots neither advance this pass again
+                                // nor supply picture proof.
+                                keyframeRepair.onOutputReleased(
+                                    repairToken, acceptedRepairToken, outputPts, render, countOutput = i == 0
+                                )
+                                val repaired = keyframeRepair.consumeRepair()
+                                applyConcealmentTransition(
+                                    CorruptionConcealmentPolicy.next(
+                                        now, concealState, concealWindowOpenedMs,
+                                        corruptionReported = reportedStamp > consumedCorruptionMs,
+                                        keyframeRepaired = repaired,
+                                        sessionHasRendered = renderedThisSession,
+                                    ), now, concealmentWarning
+                                )
+                                if (reportedStamp > consumedCorruptionMs) consumedCorruptionMs = reportedStamp
+                                if (repaired) reportKeyframeRepair(events)
+                            }
+                            if (render) {
+                                lastFrameRenderedMs = now
+                                renderedThisSession = true
+                                framesRenderedThisSession++
+                                // Report the first actual render, even if a later slot fails.
+                                if (!loggedFirstHardwareFrame) {
+                                    loggedFirstHardwareFrame = true
+                                    events.info(
+                                        if (keyframeRepair.keyframeDecoded) "First frame rendered (hardware decode)"
+                                        else "First frame rendered (hardware decode) - no keyframe has decoded " +
+                                            "yet, so this is output, not a picture"
                                     )
                                 }
-                                events.info("VideoDecoder: keyframe decoded - the picture is repaired")
-                                events.callback(onKeyframeObserved)
-
-                            }
-                            framesRenderedThisSession++
-                            // The one landmark that says video actually reached the screen on the path
-                            // almost every unit runs. Driven by its own flag rather than the listener
-                            // below, which only exists while the projection activity is up — the sessions
-                            // worth timing are exactly the ones where it might not be.
-                            if (!loggedFirstHardwareFrame) {
-                                loggedFirstHardwareFrame = true
-                                // The flag resets per codec instance, so on a warm rebuild this first
-                                // frame can be gray output decoded from a P-frame rather than a picture.
-                                // Say which, keeping the prefix that marks the landmark.
-                                events.info(
-                                    if (keyframeRepair.keyframeDecoded) "First frame rendered (hardware decode)"
-                                    else "First frame rendered (hardware decode) - no keyframe has decoded " +
-                                        "yet, so this is output, not a picture"
-                                )
-                            }
-                            onFirstFrameListener?.let { expected ->
-                                events.callback {
-                                    // Keep the notification pending if this worker retires before
-                                    // dispatch. Once claimed, deliver the captured callback even if
-                                    // retirement follows: it must not be lost or clear a new one.
-                                    val claimed = publishOutput(self) {
-                                        if (onFirstFrameListener === expected) {
-                                            onFirstFrameListener = null
-                                            expected
-                                        } else null
+                                val expected = onFirstFrameListener
+                                if (expected != null && expected !== queuedFirstFrameListener) {
+                                    queuedFirstFrameListener = expected
+                                    events.callback {
+                                        // Claim at dispatch so retirement cannot consume a replacement listener.
+                                        val claimed = publishOutput(self) {
+                                            if (onFirstFrameListener === expected) {
+                                                onFirstFrameListener = null
+                                                expected
+                                            } else null
+                                        }
+                                        claimed?.invoke()
                                     }
-                                    claimed?.invoke()
                                 }
+                                frameCount++
+                                framesRendered++
+                                // The surface keeps one picture per pass, including a partial pass.
+                                if (!presented) {
+                                    framesPresented++
+                                    presented = true
+                                }
+                            } else if (!outcome.renders) {
+                                framesConcealed++
+                            } else {
+                                framesSkippedAtRender++
                             }
-
-                            frameCount++
-                            framesRendered++
-                            // Once per pass, on the last buffer only - the one the surface keeps.
-                            framesPresented++
-
+                            Unit
+                        } ?: break@outputLoop
+                    }
+                    consecutiveErrors = 0
+                    publishOutput(self) {
+                        if (presented) {
                             val now = System.currentTimeMillis()
                             val elapsed = now - lastFpsLogTime
                             if (elapsed >= 1000) {
@@ -2406,8 +2861,6 @@ class VideoDecoder(
                                 frameCount = 0
                                 lastFpsLogTime = now
                             }
-                        } else {
-                            framesConcealed++
                         }
                         Unit
                     } ?: break
@@ -2420,11 +2873,23 @@ class VideoDecoder(
 
                 val restart = publishOutput(self) {
                     logThroughput(info, warn)
+                    if (keyframeRepair.consumeRepair()) {
+                        // Input acceptance can finish after its sole output has already rendered.
+                        // Finish on a bounded idle tick; a static phone screen need not send more.
+                        val now = elapsedRealtime()
+                        applyConcealmentTransition(
+                            CorruptionConcealmentPolicy.next(
+                                now, concealState, concealWindowOpenedMs,
+                                corruptionReported = false, keyframeRepaired = true,
+                                sessionHasRendered = renderedThisSession,
+                            ), now, concealmentWarning
+                        )
+                        reportKeyframeRepair(events)
+                    }
 
                     // A window can only close on an output buffer, and a phone that goes idle
-                    // mid-window sends none - so the cap is also held on wall clock, once per loop
-                    // turn (the dequeue above times out in 10ms). On expiry there is no buffer to
-                    // show; the transition and its line happen now, the next buffer renders.
+                    // mid-window sends none. Check the wall-clock cap on each bounded dequeue
+                    // timeout too; the next buffer renders even if none arrived at expiry.
                     if (concealState == CorruptionConcealmentPolicy.State.CONCEALING) {
                         val tickNow = elapsedRealtime()
                         applyConcealmentTransition(
@@ -2440,16 +2905,14 @@ class VideoDecoder(
                         )
                     }
 
-                    // Stall detection: if we rendered at least one frame but haven't
-                    // produced output in SYNC_STALL_THRESHOLD_MS, check if input bytes
-                    // are still arriving from the phone. If no input bytes arrived recently,
-                    // Android Auto has simply paused the stream (idle/static screen), so
-                    // we update lastOutputMs to prevent false-positive restarts and screen flickering.
+                    // If output has stalled but input is no longer arriving, Android Auto has
+                    // paused the stream (idle/static screen), not wedged the codec.
                     val now = elapsedRealtime()
                     val stallGap = now - lastOutputMs
-                    // A rebuilt codec that has not yet produced its first frame gets the longer
-                    // warm-up window when this session has already rendered - see the constant.
-                    val stallThreshold = if (lastFrameRenderedMs == 0L && renderedThisSession) {
+                    // A new codec on a connection that has already rendered gets more time for
+                    // its first frame, including after GAL replaced the stream.
+                    val projectionHasRendered = renderedThisSession || renderedBeforeMediaReplacement
+                    val stallThreshold = if (lastFrameRenderedMs == 0L && projectionHasRendered) {
                         WARM_RECONFIGURE_FIRST_FRAME_GRACE_MS
                     } else {
                         SYNC_STALL_THRESHOLD_MS
@@ -2461,7 +2924,7 @@ class VideoDecoder(
                             inputIdleGapMs = inputIdleGap,
                             inputIdleThresholdMs = SYNC_STALL_THRESHOLD_MS,
                             keyframeDecodedSinceStart = keyframeRepair.keyframeDecoded,
-                            sessionHasRendered = renderedThisSession,
+                            sessionHasRendered = projectionHasRendered,
                         )
                         if (cause == DecoderStallCausePolicy.Cause.PHONE_IDLE) {
                             // Stream is idle on the phone side (no new video frames arriving).
@@ -2480,9 +2943,9 @@ class VideoDecoder(
                                 lastSyncStallSuppressedLogMs = now
                                 events.warn("Decoder has had no keyframe since it started ${stallGap}ms ago - waiting for one instead of rebuilding.")
                             }
-                            // The ask runs on the shorter of the two clocks. This loop turns over every
-                            // 10ms, so it needs its own throttle rather than the report's - the same
-                            // one every other keyframe request in the app is held to.
+                            // The ask runs on the shorter of the two clocks. Output polling is
+                            // faster than the request interval, so keep the same throttle as
+                            // every other keyframe request in the app.
                             if (VideoRecoveryPolicy.canRequestKeyframe(now, lastKeyframeStarvedAskMs)) {
                                 lastKeyframeStarvedAskMs = now
                                 events.callback(onKeyframeStarved)
@@ -2520,6 +2983,18 @@ class VideoDecoder(
                 events.dispatch(isCurrent)
                 if (restart) break
             } catch (e: Exception) {
+                // A failed catch-up dequeue or format callback can leave earlier output indices
+                // in our hands. Return those slots before retrying, or a busy codec can stall
+                // permanently waiting for buffers this worker has forgotten.
+                var returnFailed = false
+                while (releasedCount < readyCount && running && outputThread === self) {
+                    try {
+                        currentCodec.releaseOutputBuffer(readyIndices[releasedCount], false)
+                    } catch (_: Exception) {
+                        returnFailed = true
+                    }
+                    releasedCount++
+                }
                 val restart = publishOutput(self) {
                     // MediaCodec has classified its own failures since API 21 and this read them all
                     // as the same thing: a component saying it was busy spent a strike, and one
@@ -2530,6 +3005,11 @@ class VideoDecoder(
                         "Codec exception in output thread - ${DecoderExceptionPolicy.describe(response)}: " +
                             "${e.message}"
                     )
+                    if (returnFailed) {
+                        events.error("Could not return held codec output. Forcing restart.")
+                        scheduleRestart("output_buffer_return_failed")
+                        return@publishOutput true
+                    }
                     when (response) {
                         DecoderExceptionPolicy.Response.CONTINUE -> {}
                         DecoderExceptionPolicy.Response.RESTART_NOW -> {
